@@ -1,29 +1,21 @@
 //! Reference consumer: a single-asset deposit vault that refuses deposits
-//! while the asset is not covered according to the coverage ledger. Large
-//! withdrawals require a secondary approver, regardless of coverage status.
-//! The vault also exposes a stake-slashing path for reports whose disputes
-//! have been confirmed by the reporter registry.
+//! while the asset is not covered according to the coverage ledger.
+//! Withdrawals are never coverage-gated; large withdrawals require a second
+//! approver and an admin-configured delay can be applied.
 #![no_std]
 #![allow(clippy::too_many_arguments)]
-
-mod audit;
-mod health;
-
-pub use audit::{AuditAction, AuditEntry};
+#![allow(clippy::needless_borrows_for_generic_args)]
 
 use plimsoll_types::{
-    coverage_bps, CoverageLedgerClient, RegistryClient, Tier, INSTANCE_EXTEND_TO,
+    coverage_bps, CoverageLedgerClient, Tier, WithdrawalRequest, INSTANCE_EXTEND_TO,
     INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
 };
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contractmeta, contracttype,
-    panic_with_error, token, Address, BytesN, Env,
+    panic_with_error, token, Address, Env, Vec,
 };
 
-/// Contract version. Increment on every behavioural change.
-const VERSION: u32 = 2;
-/// Denominator for basis-point calculations.
-const BPS_DENOMINATOR: i128 = 10_000;
+const VERSION: u32 = 1;
 
 contractmeta!(key = "description", val = "Plimsoll Covered Vault");
 contractmeta!(
@@ -51,6 +43,13 @@ pub struct PendingWithdrawal {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingWithdrawal {
+    pub amount: i128,
+    pub available_at: u64,
+}
+
+#[contracttype]
 #[derive(Clone)]
 pub(crate) enum DataKey {
     Admin,
@@ -61,18 +60,12 @@ pub(crate) enum DataKey {
     MigratedTo,
     MigratedFrom,
     Balance(Address),
+    WithdrawalQueue,
     PendingAdmin,
     WithdrawalDelay,
     PendingWithdrawal(Address),
     SlashBps,
     Slashed(BytesN<32>),
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingWithdrawal {
-    amount: i128,
-    available_at: u64,
 }
 
 #[contracterror]
@@ -83,15 +76,10 @@ pub enum VaultError {
     NotCovered = 2,
     InsufficientBalance = 3,
     InvalidThreshold = 4,
-    NoPendingWithdrawal = 5,
-    WithdrawalDelayNotElapsed = 6,
-    NoPendingAdmin = 7,
-    InvalidDelay = 8,
-    Unauthorized = 9,
-    InvalidSlashConfig = 10,
-    DisputeNotConfirmed = 11,
-    InvalidSlashAmount = 12,
-    AlreadySlashed = 13,
+    NoPendingAdmin = 5,
+    InvalidDelay = 6,
+    NoPendingWithdrawal = 7,
+    WithdrawalDelayNotElapsed = 8,
 }
 
 #[contractevent]
@@ -173,23 +161,6 @@ pub struct ThresholdsUpdated {
     pub new_min_tier: Tier,
 }
 
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SlashConfigSet {
-    pub slash_bps: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterSlashed {
-    #[topic]
-    pub reporter: Address,
-    #[topic]
-    pub report_id: BytesN<32>,
-    pub amount: i128,
-    pub remaining_stake: i128,
-}
-
 #[contract]
 pub struct CoveredVault;
 
@@ -210,25 +181,7 @@ pub(crate) fn config(env: &Env) -> VaultConfig {
     env.storage()
         .instance()
         .get(&DataKey::Config)
-        .expect("config is set in the constructor")
-}
-
-fn pending_admin(env: &Env) -> Option<Address> {
-    env.storage().instance().get(&DataKey::PendingAdmin)
-}
-
-fn pending_admin(env: &Env) -> Option<Address> {
-    env.storage().instance().get(&DataKey::PendingAdmin)
-}
-
-/// The coverage check `deposit` makes, using the stored config.
-fn is_open(env: &Env, cfg: &VaultConfig) -> bool {
-    CoverageLedgerClient::new(env, &cfg.ledger).is_covered(
-        &cfg.asset,
-        &cfg.min_bps,
-        &cfg.max_age,
-        &cfg.min_tier,
-    )
+        .unwrap_or_else(|| unreachable!("config is set in the constructor"))
 }
 
 fn balance_of(env: &Env, who: &Address) -> i128 {
@@ -303,47 +256,68 @@ fn set_balance(env: &Env, who: &Address, amount: i128) {
         .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
 }
 
-fn require_admin(env: &Env, candidate: &Address) {
-    candidate.require_auth();
-    if candidate != &admin(env) {
-        panic_with_error!(env, VaultError::Unauthorized);
-    }
+fn read_withdrawal_queue(env: &Env) -> Vec<WithdrawalRequest> {
+    env.storage()
+        .persistent()
+        .get::<_, Vec<WithdrawalRequest>>(&DataKey::WithdrawalQueue)
+        .unwrap_or_else(|| Vec::new(env))
 }
 
-fn slash_bps(env: &Env) -> u32 {
+fn write_withdrawal_queue(env: &Env, queue: &Vec<WithdrawalRequest>) {
     env.storage()
-        .instance()
-        .get(&DataKey::SlashBps)
-        .unwrap_or(0)
+        .persistent()
+        .set(&DataKey::WithdrawalQueue, queue);
+    env.storage().persistent().extend_ttl(
+        &DataKey::WithdrawalQueue,
+        PERSISTENT_THRESHOLD,
+        PERSISTENT_EXTEND_TO,
+    );
+}
+
+fn add_withdrawal_request(env: &Env, requester: Address, amount: i128, unlock_ledger: u32) {
+    let mut queue = read_withdrawal_queue(env);
+    queue.push_back(WithdrawalRequest {
+        requester,
+        amount,
+        unlock_ledger,
+    });
+    write_withdrawal_queue(env, &queue);
+}
+
+fn get_withdrawal_queue(env: &Env, cursor: Option<u32>, limit: u32) -> Vec<(Address, i128, u32)> {
+    let queue = read_withdrawal_queue(env);
+    let start = cursor.unwrap_or(0);
+    let page = limit.min(50u32);
+    let mut out: Vec<(Address, i128, u32)> = Vec::new(env);
+    let mut i = 0u32;
+    while i < queue.len() && out.len() < page {
+        if i >= start {
+            if let Some(req) = queue.get(i) {
+                out.push_back((req.requester.clone(), req.amount, req.unlock_ledger));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn pending_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::PendingAdmin)
+}
+
+/// The coverage check `deposit` makes, using the stored config.
+fn is_open(env: &Env, cfg: &VaultConfig) -> bool {
+    CoverageLedgerClient::new(env, &cfg.ledger).is_covered(
+        &cfg.asset,
+        &cfg.min_bps,
+        &cfg.max_age,
+        &cfg.min_tier,
+    )
 }
 
 #[contractimpl]
 #[allow(clippy::too_many_arguments)]
 impl CoveredVault {
-    /// Informational only. The gate still evaluates its own policy.
-    pub fn health_score(env: Env) -> Option<u32> {
-        let cfg = config(&env);
-        let coverage =
-            CoverageLedgerClient::new(&env, &cfg.ledger).coverage(&cfg.asset, &cfg.min_tier)?;
-        if coverage.supply <= 0 || coverage.reserves < 0 {
-            return None;
-        }
-        let quality = match coverage.tier {
-            Tier::AuditorSigned => 100,
-            Tier::IssuerSigned => 80,
-            Tier::Transcribed => 60,
-        };
-        health::score(
-            env.ledger().timestamp(),
-            cfg.max_age,
-            coverage.supply_timestamp,
-            coverage.report_as_of,
-            coverage.bps,
-            quality,
-        )
-    }
-
-    /// Initialises the vault.
     pub fn __constructor(
         env: Env,
         ledger: Address,
@@ -351,11 +325,14 @@ impl CoveredVault {
         min_bps: u32,
         max_age: u64,
         min_tier: Tier,
+        approver: Address,
+        large_withdrawal_threshold: i128,
     ) {
         if large_withdrawal_threshold < 0 {
             panic_with_error!(&env, VaultError::InvalidThreshold);
         }
         let cfg = VaultConfig {
+            admin: admin.clone(),
             ledger,
             asset,
             min_bps,
@@ -374,16 +351,8 @@ impl CoveredVault {
         admin(&env)
     }
 
-    /// Replace `min_bps`, `max_age`, and `min_tier` atomically. Only the
-    /// stored admin may call this.
-    pub fn update_thresholds(
-        env: Env,
-        caller: Address,
-        min_bps: u32,
-        max_age: u64,
-        min_tier: Tier,
-    ) {
-        require_admin(&env, &caller);
+    pub fn update_thresholds(env: Env, min_bps: u32, max_age: u64, min_tier: Tier) {
+        admin(&env).require_auth();
         let mut cfg = config(&env);
         let old_min_bps = cfg.min_bps;
         let old_max_age = cfg.max_age;
@@ -404,36 +373,6 @@ impl CoveredVault {
         .publish(&env);
     }
 
-    /// Set the fee taken from each deposit, in basis points, and the address
-    /// that receives it. Admin-gated; at most `MAX_FEE_BPS = 1_000` (10%).
-    ///
-    /// # Errors
-    /// * [`VaultError::InvalidFee`] when `fee_bps` is above `MAX_FEE_BPS`
-    pub fn set_fee(env: Env, fee_bps: u32, recipient: Address) {
-        config(&env).admin.require_auth();
-        if fee_bps > MAX_FEE_BPS {
-            panic_with_error!(&env, VaultError::InvalidFee);
-        }
-        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
-        env.storage()
-            .instance()
-            .set(&DataKey::FeeRecipient, &recipient);
-        bump_instance(&env);
-        FeeSet { recipient, fee_bps }.publish(&env);
-    }
-
-    /// The fee taken from each deposit, in basis points; `0` when it was never
-    /// set.
-    pub fn fee_bps(env: Env) -> u32 {
-        stored_fee_bps(&env)
-    }
-
-    /// The address that receives the fee, or `None` when it was never set.
-    pub fn fee_recipient(env: Env) -> Option<Address> {
-        stored_fee_recipient(&env)
-    }
-
-    /// Accept a deposit from `from` while coverage is open.
     pub fn deposit(env: Env, from: Address, amount: i128) -> i128 {
         from.require_auth();
         if env
@@ -506,8 +445,6 @@ impl CoveredVault {
         new_balance
     }
 
-    /// Withdraw `amount` from the caller's vault balance immediately. Never
-    /// blocked by coverage — users can always exit regardless of status.
     pub fn withdraw(env: Env, to: Address, amount: i128) -> i128 {
         to.require_auth();
         if amount <= 0 {
@@ -538,7 +475,6 @@ impl CoveredVault {
         new_balance
     }
 
-    /// Queue a withdrawal for execution after the configured delay.
     pub fn request_withdraw(env: Env, to: Address, amount: i128) -> u64 {
         to.require_auth();
         if amount <= 0 {
@@ -638,8 +574,7 @@ impl CoveredVault {
         balance_of(&env, &of)
     }
 
-    /// The vault's actual on-chain token balance, read straight from the
-    /// asset's SAC rather than the internally tracked per-depositor sum.
+    /// The vault's actual token balance, read from the asset's SAC.
     pub fn get_balance(env: Env) -> i128 {
         let cfg = config(&env);
         token::TokenClient::new(&env, &cfg.asset).balance(&env.current_contract_address())
@@ -724,6 +659,19 @@ impl CoveredVault {
         u128::from(coverage_bps(new_reserves, supply))
     }
 
+    pub fn add_withdrawal_request(env: Env, requester: Address, amount: i128, unlock_ledger: u32) {
+        requester.require_auth();
+        add_withdrawal_request(&env, requester, amount, unlock_ledger);
+    }
+
+    pub fn get_withdrawal_queue(
+        env: Env,
+        cursor: Option<u32>,
+        limit: u32,
+    ) -> Vec<(Address, i128, u32)> {
+        get_withdrawal_queue(&env, cursor, limit)
+    }
+
     pub fn pending_admin(env: Env) -> Option<Address> {
         pending_admin(&env)
     }
@@ -739,8 +687,8 @@ impl CoveredVault {
     }
 
     pub fn accept_admin(env: Env) {
-        let new_admin = match pending_admin(&env) {
-            Some(new_admin) => new_admin,
+        let new_admin: Address = match pending_admin(&env) {
+            Some(pending) => pending,
             None => panic_with_error!(&env, VaultError::NoPendingAdmin),
         };
         new_admin.require_auth();
@@ -751,7 +699,6 @@ impl CoveredVault {
         env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage().instance().remove(&DataKey::PendingAdmin);
         bump_instance(&env);
-        audit::record(&env, AuditAction::AdminTransferred, &new_admin, 0);
         VaultAdminTransferred {
             old_admin,
             new_admin,
@@ -759,17 +706,14 @@ impl CoveredVault {
         .publish(&env);
     }
 
-    /// Alias of `propose_admin` kept for clients that use the vault-qualified name.
     pub fn propose_vault_admin(env: Env, new_admin: Address) {
-        Self::propose_admin(env, new_admin);
+        Self::propose_admin(env, new_admin)
     }
 
-    /// Alias of `accept_admin` kept for clients that use the vault-qualified name.
     pub fn accept_vault_admin(env: Env) {
-        Self::accept_admin(env);
+        Self::accept_admin(env)
     }
 
-    /// Alias of `pending_admin` kept for clients that use the vault-qualified name.
     pub fn pending_vault_admin(env: Env) -> Option<Address> {
         pending_admin(&env)
     }

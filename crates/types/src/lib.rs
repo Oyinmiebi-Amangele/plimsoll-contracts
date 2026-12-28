@@ -2,7 +2,11 @@
 //! cross-contract calls between them.
 #![no_std]
 
-use soroban_sdk::{contractclient, contracttype, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{contractclient, contracttype, Address, Bytes, BytesN, Env, String, Symbol, Vec};
+
+pub mod attestation;
+mod ledger_client;
+pub use ledger_client::is_covered;
 
 /// One day of ledgers at a 5-second close time.
 pub const DAY_IN_LEDGERS: u32 = 17_280;
@@ -418,9 +422,6 @@ pub fn coverage_bps(reserves: i128, supply: i128) -> u32 {
 pub trait RegistryInterface {
     fn role_of(env: Env, reporter: Address) -> Option<Role>;
     fn has_minimum_stake(env: Env, reporter: Address) -> bool;
-    /// Whether a newly registered reporter is still inside its probation
-    /// period and may not post reserve reports yet.
-    fn is_on_probation(env: Env, reporter: Address) -> bool;
     /// The registry-level cap on how many reporters one asset may hold.
     fn max_reporters(env: Env) -> u32;
     fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool);
@@ -457,7 +458,6 @@ pub trait CoverageLedgerInterface {
         max_age: u64,
         min_tier: Tier,
     ) -> CoverageStatus;
-    fn registry(env: Env) -> Address;
 }
 
 #[cfg(test)]

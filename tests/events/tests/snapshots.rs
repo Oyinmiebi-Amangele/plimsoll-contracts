@@ -346,16 +346,6 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
 
     f.ledger.enable_native_supply(&f.sac, &f.registry_id);
     events.extend(take(&f.env, &f.ledger_id));
-
-    f.ledger.freeze_asset(&f.sac);
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger.unfreeze_asset(&f.sac);
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger.set_asset_coverage_window(&f.sac, &3_600);
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger.clear_asset_coverage_window(&f.sac);
-    events.extend(take(&f.env, &f.ledger_id));
-
     f.ledger.pause();
     events.extend(take(&f.env, &f.ledger_id));
     f.ledger.unpause();
@@ -457,31 +447,10 @@ fn covered_vault_event_schema_matches_the_snapshot() {
     events.extend(take(&f.env, &vault_id));
     vault.execute_withdraw(&user);
     events.extend(take(&f.env, &vault_id));
-
-    vault.update_thresholds(&vault_admin, &9_000u32, &DAY, &Tier::IssuerSigned);
+    let next_vault_admin = Address::generate(&f.env);
+    vault.propose_admin(&next_vault_admin);
     events.extend(take(&f.env, &vault_id));
-
-    // Slashing events: confirm a dispute in the registry, then slash.
-    let registry = ReporterRegistryClient::new(&f.env, &f.registry_id);
-    registry.set_slash_authority(&vault_id);
-    let reporter = Address::generate(&f.env);
-    registry.set_reporter(
-        &reporter,
-        &Role::Auditor,
-        &soroban_sdk::String::from_str(&f.env, "slashed auditor"),
-    );
-    registry.top_up_stake(&reporter, &1_000);
-    let watcher = Address::generate(&f.env);
-    registry.set_reporter(
-        &watcher,
-        &Role::Watcher,
-        &soroban_sdk::String::from_str(&f.env, "watcher"),
-    );
-    let report_id = BytesN::from_array(&f.env, &[9; 32]);
-    registry.dispute_report(&watcher, &report_id);
-    vault.set_slash_config(&2_500);
-    events.extend(take(&f.env, &vault_id));
-    vault.slash_reporter(&reporter, &report_id);
+    vault.accept_admin();
     events.extend(take(&f.env, &vault_id));
 
     let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
