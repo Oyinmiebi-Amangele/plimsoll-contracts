@@ -87,38 +87,125 @@ so these errors reach maintainers rather than end users.
   exceed it.
 - **Remedy:** Use a short, non-empty display name of 1 to 64 bytes.
 
-### 5 `CooldownActive`
+### 5 `InsufficientStake`
 
-- **Raised by:** `set_reporter(reporter, role, name)`.
-- **Cause:** `reporter` was revoked in the last
-  `RE_REGISTER_COOLDOWN_LEDGERS` (17,280) ledgers, and the address has no
-  active entry. A role or name change on an active reporter is not blocked.
-- **Remedy:** Wait until the cooldown has elapsed, then register the address
-  again. Read the current ledger sequence and compare it with the ledger at
-  which the `reporter_revoked` event was emitted.
+- **Raised by:** `register_reporter(reporter, name)`.
+- **Cause:** The reporter's current balance of the configured native XLM SAC
+  is below `min_stake_stroops`.
+- **Remedy:** Fund the reporter with the required XLM balance, then retry.
 
-- **Raised by:** `vote_admin`.
-- **Cause:** No admin proposal is open.
-- **Remedy:** Have an active reporter call `propose_admin` first.
+### 6 `InvalidStakeAmount`
 
-### 22 `AlreadyVoted`
+- **Raised by:** `set_stake_requirement(stake_asset, min_stake_stroops)`.
+- **Cause:** The configured minimum is negative.
+- **Remedy:** Set a non-negative number of stroops.
 
-- **Raised by:** `vote_admin`.
-- **Cause:** The voter already voted on the open proposal.
-- **Remedy:** Each reporter may vote once per proposal.
+### 7 `ReporterAlreadyRegistered`
 
-### 23 `AdminProposalExists`
+- **Raised by:** `register_reporter(reporter, name)`.
+- **Cause:** The address already has a role. Self-registration only creates a
+  new supply-poster entry and cannot replace an admin-managed role.
+- **Remedy:** Continue using the existing role, or ask the registry admin to
+  change it with `set_reporter`.
 
-- **Raised by:** `propose_admin`.
-- **Cause:** A proposal is already open. Only one admin proposal may be open at
-  a time.
-- **Remedy:** Vote on or resolve the open proposal before proposing another.
+### 5 `InsufficientStake`
 
-### 24 `InvalidCandidate`
+- **Raised by:** `register_reporter(reporter, name)`.
+- **Cause:** The reporter's current balance of the configured native XLM SAC
+  is below `min_stake_stroops`.
+- **Remedy:** Fund the reporter with the required XLM balance, then retry.
 
-- **Raised by:** `propose_admin`.
-- **Cause:** The candidate is already the current admin.
-- **Remedy:** Propose a different address.
+### 6 `InvalidStakeAmount`
+
+- **Raised by:** `set_stake_requirement(stake_asset, min_stake_stroops)`.
+- **Cause:** The configured minimum is negative.
+- **Remedy:** Set a non-negative number of stroops.
+
+### 7 `ReporterAlreadyRegistered`
+
+- **Raised by:** `register_reporter(reporter, name)`.
+- **Cause:** The address already has a role. Self-registration only creates a
+  new supply-poster entry and cannot replace an admin-managed role.
+- **Remedy:** Continue using the existing role, or ask the registry admin to
+  change it with `set_reporter`.
+
+### 7 `InvalidMetadata`
+
+- **Raised by:** `update_reporter_metadata(reporter, name, website_uri,
+  contact_hash)`.
+- **Cause:** `Some(website_uri)` is empty or longer than 256 bytes, or
+  `Some(contact_hash)` is empty or longer than 64 bytes. A `None` field is not
+  an error; it clears that field.
+- **Remedy:** Shorten the URL or omit those fields. The `name` field is a
+  `Symbol` and is already limited to 32 bytes by the host.
+
+### 14 `InvalidConfirmWindow`
+
+- **Raised by:** `register_reporter(reporter, role, name, confirm_window_ledgers)`.
+- **Cause:** `confirm_window_ledgers` is `0`.
+- **Remedy:** Pass a positive confirmation window in ledgers.
+
+### 15 `PendingRegistrationNotFound`
+
+- **Raised by:** `confirm_registration(reporter)`.
+- **Cause:** No pending registration exists for `reporter`.
+- **Remedy:** Have the admin call `register_reporter` first.
+
+### 16 `RegistrationExpired`
+
+- **Raised by:** `confirm_registration(reporter)`.
+- **Cause:** The current ledger sequence is past `expires_at_ledger`.
+- **Remedy:** Clean up with `cleanup_expired_registration` and have the admin
+  re-register the reporter.
+### 6 `InvalidStakeAmount`
+
+- **Raised by:** `top_up_stake(reporter, amount)`, `reduce_stake(reporter, amount)`,
+  `set_stake_requirement(stake_asset, min_stake_stroops)`.
+- **Cause:** `amount` is zero or negative, or adding `amount` to the existing
+  stake, or to the total receipt supply, would overflow `i128`; or the configured minimum is negative.
+- **Remedy:** Pass a strictly positive `amount` within `i128` bounds.
+
+### 5 `InsufficientStake`
+
+- **Raised by:** `reduce_stake(reporter, amount)`,
+  `register_reporter(reporter, role, name, confirm_window_ledgers)`.
+- **Cause:** `amount` exceeds the reporter's currently tracked stake
+  (`stake_of`); or the proposed reporter's balance of the configured native
+  XLM SAC is below `min_stake_stroops`.
+- **Remedy:** Query `stake_of(reporter)` and reduce by at most that amount; or
+  fund the reporter with the required XLM balance, then retry.
+
+### 8 `InvalidMaxReporters`
+
+- **Raised by:** `set_max_reporters(max)`.
+- **Cause:** `max` is zero, which would stop every asset taking a new
+  reporter.
+- **Remedy:** Set at least 1. The default is 20, above what the per-tier caps
+  allow, so a value only changes anything when the admin lowers it.
+
+### 9 `EmptyBatch`
+
+- **Raised by:** `batch_register(reporters)`.
+- **Cause:** the list is empty, so the call would do nothing. It is refused
+  rather than succeeding silently, because an empty list is usually a bug in
+  the caller that built it.
+- **Remedy:** Pass at least one entry. A single reporter can also go through
+  `set_reporter`.
+
+### 19 `InvalidSuspensionDuration`
+
+- **Raised by:** `suspend_reporter(reporter, duration_secs)`.
+- **Cause:** `duration_secs` is zero, so the suspension would end immediately.
+- **Remedy:** Pass a positive duration in seconds, or use
+  `unsuspend_reporter` to lift an existing suspension.
+
+### 20 `NotSlashAuthority`
+
+- **Raised by:** `reporter-registry.slash_stake(caller, reporter, amount)`.
+- **Cause:** `caller` is not the slash authority configured by the registry
+  admin with `set_slash_authority`, or no authority is configured.
+- **Remedy:** Have the registry admin set the vault as slash authority first,
+  and call through that vault.
 
 ## LedgerError
 
@@ -389,76 +476,18 @@ when several apply the caller sees the first:
   `InvalidUri`). `doc_hash` is what proves the content, so a stable, short
   link is fine.
 
-### 26 `InvalidHash`
+### 26 `AssetFrozen`
 
 - **Raised by:** `post_supply`, `post_reserve`.
-- **Cause:** `breakdown_hash` or `doc_hash` is all zeros (`[0u8; 32]`), which
-  indicates an uncomputed hash and produces an unverifiable record.
-- **Remedy:** Compute the SHA-256 digest of the off-chain breakdown or
-  attestation document and pass the non-zero 32-byte hash.
-### 29 `NoPreviousReport`
+- **Cause:** An admin froze the asset with `freeze_asset`, halting new reports.
+- **Remedy:** Wait for `unfreeze_asset`, or ask the admin to lift the freeze.
 
-- **Raised by:** `post_reserve_delta`.
-- **Cause:** The reporter has no stored figure for the asset at the tier
-  they speak at now, so there is nothing to apply a delta to. This includes
-  a reporter whose role changed since their last report.
-- **Remedy:** Post a full figure with `post_reserve` first, then use deltas.
+### 27 `InvalidCoverageWindow`
 
-### 27 `AliasCycle`
-
-- **Raised by:** `canonical_asset`.
-- **Cause:** The asset's alias chain revisits an asset it has already passed
-  through, so it never reaches a canonical asset. `alias_asset` only rejects
-  `old == new`, so an admin can build a longer loop across several calls.
-- **Remedy:** Re-point one of the aliases in the loop with `alias_asset` so
-  the chain terminates. Until then the coverage views report no coverage for
-  every asset on the loop.
-
-### 28 `AliasMaxDepthExceeded`
-
-- **Raised by:** `canonical_asset`.
-- **Cause:** The alias chain is longer than `ALIAS_MAX_DEPTH` (15) hops, the
-  ceiling that bounds how many storage reads one coverage query may make.
-- **Remedy:** Collapse the chain by pointing the early aliases straight at the
-  canonical asset.
-
-### 30 `InvalidFeedKey`
-
-- **Raised by:** `set_supply_feed(sac, feed_key)`.
-- **Cause:** `feed_key` is empty, longer than 256 bytes, or contains a byte
-  outside visible non-space ASCII (for example a space or a newline).
-- **Remedy:** Pass the external Horizon supply feed key as 1 to 256 bytes of
-  printable ASCII with no whitespace, or call `clear_supply_feed(sac)` to
-  remove an anchor. The key is only a reference; the ledger never fetches it.
-
-### 31 `RateLimited`
-
-- **Raised by:** `post_reserve`, `can_post_reserve`, `can_post_report`.
-- **Cause:** The ledger has a positive `report_rate_limit()` and this reporter
-  already posted a reserve report for this asset less than that many seconds
-  ago. The limit is per `(reporter, asset)` pair; another reporter or another
-  asset is not blocked.
-- **Remedy:** Wait until `last_post_timestamp + report_rate_limit()` seconds
-  have passed for this reporter and asset, then post again. A post exactly at
-  the boundary is accepted. The admin can lower or disable the limit with
-  `set_report_rate_limit` (`0` disables it).
-### 32 `EmptyBatch`
-
-- **Raised by:** `post_reserves`.
-- **Cause:** `entries` is empty.
-- **Remedy:** Pass at least one `ReserveEntry`.
-
-### 33 `CoverageAboveCeiling`
-
-- **Raised by:** `post_reserve(reporter, sac, amount, as_of, doc_hash, doc_uri)`.
-- **Cause:** the posted reserves would give the asset more coverage than the
-  ledger admin's `max_coverage_bps` ceiling allows (for example 201% against a
-  200% ceiling). The figure is refused so a typo or an inflated claim cannot
-  be published as a misleading super-overcollateralisation number. A supply
-  snapshot must exist for this check; without one there is no ratio to judge.
-- **Remedy:** Recheck the amount and its smallest-unit scaling, or ask the
-  ledger admin to raise `max_coverage_bps`. The current ceiling is readable
-  with `max_coverage_bps()`; the default is `MAX_PLAUSIBLE_BPS` (10,000%).
+- **Raised by:** `set_asset_coverage_window`.
+- **Cause:** `max_age_secs` is zero, which would make every figure stale.
+- **Remedy:** Pass a positive number of seconds, or clear the override with
+  `clear_asset_coverage_window`.
 
 ## VaultError
 
@@ -467,136 +496,87 @@ users meet most.
 
 ### 1 `InvalidAmount`
 
-- **Raised by:** `deposit`, `withdraw`.
-- **Cause:** `amount` is zero or negative. On `deposit` it is also raised if
-  the new balance would overflow `i128`, which no real asset can reach.
+- **Raised by:** `deposit`, `withdraw`, `request_withdraw`.
+- **Cause:** `amount` is zero or negative, or a deposit would overflow `i128`.
 - **Remedy:** Send a positive amount in the asset's smallest unit.
 
 ### 2 `NotCovered`
 
 - **Raised by:** `deposit`.
-- **Cause:** `coverage-ledger.is_covered(asset, min_bps, max_age, min_tier)`
-  answered `false` with the vault's stored config. This error covers all of
-  the following, which the vault does not tell apart:
-  - No supply snapshot exists, or no report counts at `min_tier` or above.
-  - The supply snapshot was posted more than `max_age` seconds ago.
-  - The chosen report's `as_of` is more than `max_age` seconds ago.
-  - Coverage is below `min_bps`.
-- **Remedy:** Users should wait. The asset will be accepted again once fresh
-  figures show it is covered, and withdrawals are never blocked. Front ends
-  should call `can_deposit()` before offering a deposit, and to explain the
-  refusal, read `config()` and then
-  `coverage-ledger.coverage(asset, min_tier)`:
-  - `None` means a figure is missing.
-  - `bps < min_bps` means the asset is under-backed.
-  - `now - supply_timestamp > max_age` or `now - report_as_of > max_age`
-    means the figures are out of date.
+- **Cause:** The ledger's `is_covered` returned `false` for the vault's stored
+  config (missing, stale, or below `min_bps`).
+- **Remedy:** Wait for fresh covered figures; call `can_deposit()` before
+  depositing. Withdrawals are never coverage-gated.
 
 ### 3 `InsufficientBalance`
 
-- **Raised by:** `withdraw`.
-- **Cause:** `amount` is more than the caller's balance in the vault.
+- **Raised by:** `request_withdraw`, `withdraw`, `execute_withdraw`.
+- **Cause:** `amount` is more than the caller's vault balance.
 - **Remedy:** Read `balance(of)` and withdraw at most that.
 
 ### 4 `Migrated`
 
-- **Raised by:** `deposit`, `withdraw`, `migrate`, `import_migration`.
-- **Cause:** The vault has already been migrated to a new address (`migrate`
-  or `withdraw`/`deposit` on the old vault), or the destination vault has
-  already imported a migration (`import_migration`).
-- **Remedy:** For the old vault, use the new vault address recorded in the
-  `vault_migrated` event. For a destination vault, deploy a fresh vault; one
-  vault imports at most once.
+- **Raised by:** the vault constructor.
+- **Cause:** `large_withdrawal_threshold` is negative.
+- **Remedy:** Configure a non-negative amount in the asset's smallest unit.
 
-### 5 `InvalidMigration`
+### 7 `NoPendingWithdrawal`
 
-- **Raised by:** `migrate`, `import_migration`.
-- **Cause:** On `migrate`: the target is not a Wasm contract, is the vault
-  itself, or the listed holders' balances do not sum to the vault's token
-  balance (a missing, duplicated, or wrong holder). On `import_migration`: the
-  source is not a valid other vault, the supplied config does not match the
-  destination vault's config, a balance is negative, or a balance would
-  overflow `i128`.
-- **Remedy:** Deploy the destination vault with the same config. Pass the
-  complete list of holders, each once, whose balances sum to the vault's token
-  balance.
+- **Raised by:** `execute_withdraw`.
+- **Cause:** The caller has no queued withdrawal.
+- **Remedy:** Call `request_withdraw` and execute after its available time.
 
-### 9 `ReserveAssetNotApproved`
+### 8 `WithdrawalDelayNotElapsed`
 
-- **Raised by:** `deposit`.
-- **Cause:** The reserve denomination whitelist is enabled and the vault's
-  configured asset is not in the approved set.
-- **Remedy:** The vault admin approves the asset with
-  `set_approved_reserve(asset, true)`, or disables the whitelist. Withdrawals are
-  never blocked by this error.
+- **Raised by:** `execute_withdraw`.
+- **Cause:** The queued withdrawal's `available_at` is later than the current
+  timestamp.
+- **Remedy:** Retry at or after `available_at`.
 
-### 10 `InvalidCoverageFloor`
+### 7 `NoPendingAdmin`
 
-- **Raised by:** `covered-vault.set_coverage_floor`.
-- **Cause:** The requested floor is `0` bps. A zero floor would mark nothing
-  at-risk, so the vault requires a positive floor.
-- **Remedy:** Pass a positive bps value, for example `10_000` for 100%.
+- **Raised by:** `accept_admin`, `accept_vault_admin`.
+- **Cause:** No admin transfer has been proposed.
+- **Remedy:** Call `propose_admin(new_admin)` first.
 
-### 11 `InvalidLockDuration`
+### 8 `InvalidDelay`
 
-- **Raised by:** `lock_stake`.
-- **Cause:** `duration_secs` is zero.
-- **Remedy:** Pass a positive duration in seconds.
+- **Raised by:** `set_withdrawal_delay`, `request_withdraw`.
+- **Cause:** Adding the delay to the current timestamp overflows `u64`.
+- **Remedy:** Configure a delay that fits in the remaining timestamp range.
 
-### 12 `StakeLocked`
+### 9 `Unauthorized`
 
-- **Raised by:** `withdraw`, `execute_withdraw`.
-- **Cause:** The account has a stake lock whose `until` timestamp is later than
-  the ledger timestamp.
-- **Remedy:** Wait until `stake_lock_until(to)`, or ask the ledger admin to
-  call `unlock_stake(to)` when the dispute is resolved.
+- **Raised by:** `update_thresholds`.
+- **Cause:** The caller is not the stored vault admin.
+- **Remedy:** Call with the current vault admin and their auth.
 
-### 13 `NotLocked`
+### 10 `InvalidSlashConfig`
 
-- **Raised by:** `unlock_stake`.
-- **Cause:** The account has no stake lock entry.
-- **Remedy:** Check `stake_lock_until(account)` first; nothing needs clearing
-  when it returns `None`.
-### 14 `InvalidFee`
+- **Raised by:** `set_slash_config`, `slash_reporter`.
+- **Cause:** `slash_bps` is zero or above 10,000, or slashing is called before
+  a config is set.
+- **Remedy:** Call `set_slash_config` with 1..=10,000 basis points.
 
-- **Raised by:** `set_fee(fee_bps, recipient)`.
-- **Cause:** `fee_bps` is greater than `MAX_FEE_BPS = 1_000` (10%). The vault
-  refuses a fee large enough to change what a deposit is really for.
-- **Remedy:** Pass a fee between `0` and `1_000` basis points. `0` turns the
-  fee off.
+### 11 `DisputeNotConfirmed`
 
-### 15 `Paused`
+- **Raised by:** `slash_reporter`.
+- **Cause:** The report id has no dispute, or its dispute has not reached the
+  registry rejection quorum.
+- **Remedy:** Wait until `registry.dispute_confirmed(report_id)` is true.
 
-- **Raised by:** `deposit`, `withdraw`, `request_withdraw`, `execute_withdraw`.
-- **Cause:** The vault admin has asserted a per-vault pause with `pause`, and
-  freezing this vault rejects every fund-moving call until `unpause` is called.
-  The pause does not touch the coverage ledger or any other vault.
-- **Remedy:** Wait for the admin to call `unpause`, or check
-  `coverage-ledger.is_paused()` / `vault.is_paused()` to tell a paused vault
-  from an under-backed one (`NotCovered`).
+### 12 `InvalidSlashAmount`
 
-### 16 `EmergencyWithdrawalPending`
+- **Raised by:** `slash_reporter`.
+- **Cause:** The computed slash amount rounds down to zero or overflows `i128`.
+- **Remedy:** Use a reporter with stake large enough for the configured slash
+  fraction.
 
-- **Raised by:** `propose_emergency_withdrawal`.
-- **Cause:** an emergency withdrawal is already scheduled. Only one may be
-  pending, so the withdrawal depositors were told about is the one that runs.
-- **Remedy:** `cancel_emergency_withdrawal` first, or wait for the pending one
-  to execute. `pending_emergency_withdrawal()` shows what is scheduled.
+### 13 `AlreadySlashed`
 
-### 17 `NoEmergencyWithdrawal`
-
-- **Raised by:** `execute_emergency_withdrawal`, `cancel_emergency_withdrawal`.
-- **Cause:** nothing is scheduled -- it was never proposed, or it has already
-  executed or been cancelled.
-- **Remedy:** Check `pending_emergency_withdrawal()`, and propose one if the
-  withdrawal is still wanted.
-
-### 18 `EmergencyLocked`
-
-- **Raised by:** `execute_emergency_withdrawal`.
-- **Cause:** the scheduled withdrawal has not served its 48-hour time-lock.
-  The delay is a constant, not a setting, so it cannot be shortened.
-- **Remedy:** Wait until `pending_emergency_withdrawal().unlock_at`.
+- **Raised by:** `slash_reporter`.
+- **Cause:** The same report id was already slashed.
+- **Remedy:** Nothing; each report id can be slashed once.
 
 ## Errors from the asset contract
 

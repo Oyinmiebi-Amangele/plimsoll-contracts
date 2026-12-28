@@ -51,8 +51,8 @@ fn policy(env: &Env) -> Policy {
         .expect("policy is set in the constructor")
 }
 
-/// One cross-contract call. Returns true only when the ledger answers that
-/// the asset is covered.
+/// One cross-contract call. Returns true only when the ledger says the asset
+/// is covered; stale and uncovered both block acceptance.
 fn covered(env: &Env, p: &Policy) -> bool {
     is_covered(env, &p.ledger, &p.asset, p.min_bps, p.max_age, p.min_tier)
 }

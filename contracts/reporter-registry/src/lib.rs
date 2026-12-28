@@ -10,9 +10,6 @@ use plimsoll_types::{
     Role, DEFAULT_MAX_REPORTERS_PER_ASSET, INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD,
     PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD, UPGRADE_DELAY_LEDGERS,
 };
-use plimsoll_validation::{
-    validate_metadata, validate_name, validate_positive_amount, ValidationError,
-};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, Address,
     BytesN, ContractExecutable, Env, String,
@@ -28,6 +25,16 @@ pub const DISPUTE_HOLDING_PERIOD_SECS: u64 = 86_400;
 
 const VERSION: u32 = 1;
 
+contractmeta!(key = "description", val = "Plimsoll Reporter Registry");
+contractmeta!(
+    key = "repository",
+    val = "https://github.com/plimsoll-protocol/plimsoll-contracts"
+);
+
+/// Contract version. Increment on every behavioural change.
+const VERSION: u32 = 2;
+
+// Contract metadata for `stellar contract info meta`
 contractmeta!(key = "description", val = "Plimsoll Reporter Registry");
 contractmeta!(
     key = "repository",
@@ -52,16 +59,21 @@ pub(crate) enum DataKey {
     MaxReporters,
     DisputeQuorum,
     Dispute(BytesN<32>),
-    Ledger,
-    Score(Address),
-    DisplayName(Address),
+    /// Unix-timestamp until which the reporter is suspended. Absent means the
+    /// reporter is not suspended.
+    Suspension(Address),
     PendingReporter(Address),
-    Reporters,
+    /// A reporter's self-assigned category tags.
     Tags(Address),
+    /// Reverse index: reporters currently holding a given category tag.
     Category(Symbol),
-    /// Seconds a newly registered reporter is on probation. Absent means 0
-    /// (probation disabled).
-    ProbationPeriod,
+    /// The coverage-ledger contract trusted to report post/retract outcomes
+    /// for reputation scoring.
+    Ledger,
+    /// A reporter's reputation score.
+    Score(Address),
+    /// The contract authorised to slash reporter stakes (the covered vault).
+    SlashAuthority,
 }
 
 #[contracttype]
@@ -89,42 +101,22 @@ pub enum RegistryError {
     InvalidName = 2,
     UpgradeNotProposed = 3,
     UpgradeDelayNotElapsed = 4,
-    InsufficientStake = 5,
+    InvalidMetadata = 5,
     InvalidStakeAmount = 6,
-    ReporterAlreadyRegistered = 7,
-    InvalidMetadata = 8,
-    InvalidMaxReporters = 9,
-    EmptyBatch = 10,
-    InvalidConfirmWindow = 11,
-    PendingRegistrationNotFound = 12,
-    RegistrationExpired = 13,
-    InvalidQuorum = 14,
-    DuplicateDispute = 15,
-    DisputeAlreadyRejected = 16,
-    HoldingPeriodElapsed = 17,
-    TooManyTags = 18,
-    UntrustedLedger = 19,
-}
-
-/// One place where validation failures become registry errors.
-pub(crate) fn check<T>(env: &Env, result: Result<T, ValidationError>) -> T {
-    match result {
-        Ok(value) => value,
-        Err(error) => panic_with_error!(env, registry_error(error)),
-    }
-}
-
-fn registry_error(error: ValidationError) -> RegistryError {
-    match error {
-        ValidationError::InvalidName => RegistryError::InvalidName,
-        ValidationError::InvalidMetadata => RegistryError::InvalidMetadata,
-        ValidationError::InvalidStakeAmount => RegistryError::InvalidStakeAmount,
-        ValidationError::InvalidUri | ValidationError::UriTooShort => {
-            RegistryError::InvalidMetadata
-        }
-        ValidationError::InvalidAmount => RegistryError::InvalidStakeAmount,
-        ValidationError::FutureTimestamp => RegistryError::InvalidMetadata,
-    }
+    InsufficientStake = 7,
+    InvalidMaxReporters = 8,
+    EmptyBatch = 9,
+    InvalidConfirmWindow = 10,
+    PendingRegistrationNotFound = 11,
+    RegistrationExpired = 12,
+    InvalidQuorum = 13,
+    DuplicateDispute = 14,
+    DisputeAlreadyRejected = 15,
+    HoldingPeriodElapsed = 16,
+    TooManyTags = 17,
+    UntrustedLedger = 18,
+    InvalidSuspensionDuration = 19,
+    NotSlashAuthority = 20,
 }
 
 #[contractevent]
@@ -312,73 +304,21 @@ pub struct ReportRejected {
     pub dispute_count: u32,
 }
 
+/// Published when an admin temporarily locks a registered reporter.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterEndorsed {
-    #[topic]
-    pub applicant: Address,
-    #[topic]
-    pub endorser: Address,
-    pub endorsement_count: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InactivityPolicySet {
-    pub threshold_secs: u64,
-    pub warning_secs: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EndorsementWithdrawn {
-    #[topic]
-    pub applicant: Address,
-    #[topic]
-    pub endorser: Address,
-    pub endorsement_count: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterInactivityWarning {
+pub struct ReporterSuspended {
     #[topic]
     pub reporter: Address,
-    pub last_active_at: u64,
-    pub suspend_at: u64,
+    pub until: u64,
 }
 
+/// Published when an admin lifts a reporter's suspension early.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterInactivitySuspended {
+pub struct ReporterUnsuspended {
     #[topic]
     pub reporter: Address,
-    pub last_active_at: u64,
-    pub suspended_at: u64,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EndorsementThresholdSet {
-    #[topic]
-    pub threshold: u32,
-}
-
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReporterActivityRecorded {
-    #[topic]
-    pub reporter: Address,
-    pub last_active_at: u64,
-}
-
-#[contracttype]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum InactivityStatus {
-    Active = 0,
-    Warning = 1,
-    Suspended = 2,
 }
 
 #[contract]
@@ -401,48 +341,21 @@ fn pending(env: &Env) -> Option<PendingUpgrade> {
     env.storage().instance().get(&DataKey::PendingUpgrade)
 }
 
-pub(crate) fn read_persistent<V: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
-    env: &Env,
-    key: &DataKey,
-) -> Option<V> {
-    let value = env.storage().persistent().get::<_, V>(key);
-    if value.is_some() {
-        env.storage()
-            .persistent()
-            .extend_ttl(key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+fn read_index(env: &Env) -> Vec<Address> {
+    let key = DataKey::ReporterIndex;
+    match env.storage().persistent().get::<_, Vec<Address>>(&key) {
+        Some(index) => {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+            index
+        }
+        None => Vec::new(env),
     }
-    value
 }
 
-fn write_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
-    env: &Env,
-    key: &DataKey,
-    value: &V,
-) {
-    env.storage().persistent().set(key, value);
-    env.storage()
-        .persistent()
-        .extend_ttl(key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-}
-
-/// Addresses the registry has entries for, in first-registration order.
-pub(crate) fn reporters(env: &Env) -> Vec<Address> {
-    let key = DataKey::Reporters;
-    let index = env.storage().persistent().get::<_, Vec<Address>>(&key);
-    if index.is_some() {
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-    }
-    index.unwrap_or_else(|| Vec::new(env))
-}
-
-fn write_reporters(env: &Env, index: &Vec<Address>) {
-    let key = DataKey::Reporters;
-    if index.is_empty() {
-        env.storage().persistent().remove(&key);
-        return;
-    }
+fn write_index(env: &Env, index: &Vec<Address>) {
+    let key = DataKey::ReporterIndex;
     env.storage().persistent().set(&key, index);
     env.storage()
         .persistent()
@@ -465,7 +378,7 @@ fn index_remove(env: &Env, reporter: &Address) {
     }
 }
 
-pub(crate) fn meets_minimum_stake(env: &Env, reporter: &Address) -> bool {
+fn meets_minimum_stake(env: &Env, reporter: &Address) -> bool {
     let minimum = env
         .storage()
         .instance()
@@ -485,7 +398,9 @@ pub(crate) fn meets_minimum_stake(env: &Env, reporter: &Address) -> bool {
     TokenClient::new(env, &asset).balance(reporter) >= minimum
 }
 
-pub(crate) fn configured_max_reporters(env: &Env) -> u32 {
+/// The admin's per-asset reporter cap, or `DEFAULT_MAX_REPORTERS_PER_ASSET`
+/// while it has not been set.
+fn configured_max_reporters(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&DataKey::MaxReporters)
@@ -509,6 +424,151 @@ fn require_registered(env: &Env, reporter: &Address) {
     {
         panic_with_error!(env, RegistryError::ReporterNotFound);
     }
+}
+
+fn is_registered(env: &Env, reporter: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .has(&DataKey::Reporter(reporter.clone()))
+}
+
+fn endorsement_threshold_value(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::EndorsementThreshold)
+        .unwrap_or(0)
+}
+
+fn stored_endorsements(env: &Env, applicant: &Address) -> Vec<Address> {
+    let key = DataKey::Endorsements(applicant.clone());
+    let stored = env.storage().persistent().get::<_, Vec<Address>>(&key);
+    if stored.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    stored.unwrap_or_else(|| Vec::new(env))
+}
+
+/// Endorsers that still hold a registration, in endorsement order. A revoked
+/// reporter's endorsement stops counting without a second admin action.
+fn valid_endorsements(env: &Env, applicant: &Address) -> Vec<Address> {
+    let stored = stored_endorsements(env, applicant);
+    let mut valid = Vec::new(env);
+    for endorser in stored.iter() {
+        if is_registered(env, &endorser) && !valid.contains(&endorser) {
+            valid.push_back(endorser);
+        }
+    }
+    valid
+}
+
+fn write_endorsements(env: &Env, applicant: &Address, endorsers: &Vec<Address>) {
+    let key = DataKey::Endorsements(applicant.clone());
+    if endorsers.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, endorsers);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+}
+
+/// Remove a reporter's registration, metadata and stake, emitting the same
+/// events `revoke` does. Caller is responsible for the admin auth check.
+/// Whether `reporter` is on the permanent ban list. Reading an existing entry
+/// extends its TTL like `get_reporter`.
+fn banned(env: &Env, reporter: &Address) -> bool {
+    let key = DataKey::Banned(reporter.clone());
+    let banned = env.storage().persistent().get::<_, bool>(&key);
+    if banned.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    banned.unwrap_or(false)
+}
+
+fn deregister_one(env: &Env, reporter: Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Reporter(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Suspension(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::ReporterDisplayName(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingReporter(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Expiry(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Metadata(reporter.clone()));
+    index_remove(env, &reporter);
+    let stake_key = DataKey::Stake(reporter.clone());
+    if let Some(old_stake) = env.storage().persistent().get::<_, i128>(&stake_key) {
+        env.storage().persistent().remove(&stake_key);
+        if old_stake > 0 {
+            StakeChanged {
+                reporter: reporter.clone(),
+                old_stake,
+                new_stake: 0,
+            }
+            .publish(env);
+        }
+    }
+    // The stake is gone, so the receipts that stood for it are burned too.
+    settle_receipt(env, &reporter, 0);
+    index_remove(env, &reporter);
+    bump_instance(env);
+    ReporterRevoked { reporter }.publish(env);
+}
+
+fn whitelist_mode_enabled(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::WhitelistMode)
+        .unwrap_or(false)
+}
+
+fn is_whitelisted_inner(env: &Env, reporter: &Address) -> bool {
+    let key = DataKey::Whitelisted(reporter.clone());
+    let listed = env.storage().persistent().has(&key);
+    if listed {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    listed
+}
+
+/// Store an i128 under `key`, removing the entry when the value falls to zero
+/// so a fully withdrawn delegation leaves nothing behind.
+fn write_value(env: &Env, key: &DataKey, value: i128) {
+    if value == 0 {
+        env.storage().persistent().remove(key);
+    } else {
+        env.storage().persistent().set(key, &value);
+        env.storage()
+            .persistent()
+            .extend_ttl(key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+}
+
+fn read_delegation(env: &Env, reporter: &Address, delegator: &Address) -> i128 {
+    let key = DataKey::Delegation(reporter.clone(), delegator.clone());
+    let amount = env.storage().persistent().get::<_, i128>(&key);
+    if amount.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    amount.unwrap_or(0)
 }
 
 fn read_stake(env: &Env, reporter: &Address) -> i128 {
@@ -827,6 +887,11 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
+    pub fn has_minimum_stake(env: Env, reporter: Address) -> bool {
+        meets_minimum_stake(&env, &reporter)
+    }
+
+    /// Add a reporter, or change an existing reporter's role and name.
     pub fn set_reporter(env: Env, reporter: Address, role: Role, name: String) {
         admin(&env).require_auth();
         check(&env, validate_name(&name));
@@ -863,6 +928,9 @@ impl ReporterRegistry {
         if confirm_window_ledgers == 0 {
             panic_with_error!(&env, RegistryError::InvalidConfirmWindow);
         }
+        if !meets_minimum_stake(&env, &reporter) {
+            panic_with_error!(&env, RegistryError::InsufficientStake);
+        }
         let expires_at_ledger = env
             .ledger()
             .sequence()
@@ -894,18 +962,8 @@ impl ReporterRegistry {
         if env.ledger().sequence() > pending.expires_at_ledger {
             panic_with_error!(&env, RegistryError::RegistrationExpired);
         }
-        let threshold = endorsement_threshold_value(&env);
-        if threshold > 0 && Self::endorsement_count(env.clone(), reporter.clone()) < threshold {
-            panic_with_error!(&env, RegistryError::InsufficientEndorsements);
-        }
         env.storage().persistent().remove(&pending_key);
         let key = DataKey::Reporter(reporter.clone());
-        if !env.storage().persistent().has(&key)
-            && whitelist_mode_enabled(&env)
-            && !is_whitelisted_inner(&env, &reporter)
-        {
-            panic_with_error!(&env, RegistryError::NotWhitelisted);
-        }
         let added_at = env
             .storage()
             .persistent()
@@ -917,7 +975,10 @@ impl ReporterRegistry {
             name: pending.name.clone(),
             added_at,
         };
-        write_persistent(&env, &key, &info);
+        env.storage().persistent().set(&key, &info);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         index_add(&env, &reporter);
         bump_instance(&env);
         ReporterSet {
@@ -943,6 +1004,19 @@ impl ReporterRegistry {
         true
     }
 
+    /// Read a pending reporter registration if one exists and has not expired.
+    pub fn get_pending_reporter(env: Env, reporter: Address) -> Option<PendingReporter> {
+        let key = DataKey::PendingReporter(reporter);
+        let pending = env.storage().persistent().get::<_, PendingReporter>(&key)?;
+        if env.ledger().sequence() > pending.expires_at_ledger {
+            return None;
+        }
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        Some(pending)
+    }
+
     pub fn revoke(env: Env, reporter: Address) {
         admin(&env).require_auth();
         require_registered(&env, &reporter);
@@ -962,6 +1036,18 @@ impl ReporterRegistry {
         }
     }
 
+    /// Count reporters with a live registration.
+    pub fn reporter_count(env: Env) -> u32 {
+        let mut count = 0u32;
+        for reporter in read_index(&env).iter() {
+            if env.storage().persistent().has(&DataKey::Reporter(reporter)) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Top up a registered reporter's tracked stake by `amount`.
     pub fn top_up_stake(env: Env, reporter: Address, amount: i128) -> i128 {
         admin(&env).require_auth();
         require_registered(&env, &reporter);
@@ -988,6 +1074,188 @@ impl ReporterRegistry {
         new_stake
     }
 
+    /// A reporter's tracked stake, or `0` when none is recorded.
+    /// Turn reporter whitelist mode on or off. When on, registering an
+    /// address that is not whitelisted is refused; existing reporters are
+    /// unaffected.
+    pub fn set_whitelist_mode(env: Env, enabled: bool) {
+        admin(&env).require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::WhitelistMode, &enabled);
+        bump_instance(&env);
+        WhitelistModeSet { enabled }.publish(&env);
+    }
+
+    /// Whether whitelist mode is on. Off until an admin turns it on, so an
+    /// upgraded registry keeps registering as before without a migration.
+    pub fn whitelist_mode(env: Env) -> bool {
+        whitelist_mode_enabled(&env)
+    }
+
+    /// Pre-approve an address so it may be registered while whitelist mode is
+    /// on. Approving does not register the address.
+    pub fn whitelist_reporter(env: Env, reporter: Address) {
+        admin(&env).require_auth();
+        let key = DataKey::Whitelisted(reporter.clone());
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        bump_instance(&env);
+        ReporterWhitelisted { reporter }.publish(&env);
+    }
+
+    /// Remove an address from the whitelist. An existing registration is not
+    /// revoked; this only blocks future registration of the address.
+    ///
+    /// # Errors
+    /// * [`RegistryError::NotWhitelisted`] when the address is not listed
+    pub fn unwhitelist_reporter(env: Env, reporter: Address) {
+        admin(&env).require_auth();
+        let key = DataKey::Whitelisted(reporter.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, RegistryError::NotWhitelisted);
+        }
+        env.storage().persistent().remove(&key);
+        bump_instance(&env);
+        ReporterUnwhitelisted { reporter }.publish(&env);
+    }
+
+    pub fn is_whitelisted(env: Env, reporter: Address) -> bool {
+        is_whitelisted_inner(&env, &reporter)
+    }
+
+    /// Lock tracked stake on a registered reporter's behalf. The delegator
+    /// authorises the call and cannot withdraw more than it locked.
+    ///
+    /// # Errors
+    /// * [`RegistryError::ReporterNotFound`] when `reporter` has no entry
+    /// * [`RegistryError::InvalidStakeAmount`] when `amount` is not positive,
+    ///   or the stake or delegation would overflow
+    ///
+    /// # Events
+    /// * [`StakeChanged`] then [`DelegationChanged`]
+    pub fn delegate_stake(env: Env, delegator: Address, reporter: Address, amount: i128) -> i128 {
+        delegator.require_auth();
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Reporter(reporter.clone()))
+        {
+            panic_with_error!(&env, RegistryError::ReporterNotFound);
+        }
+        if amount <= 0 {
+            panic_with_error!(&env, RegistryError::InvalidStakeAmount);
+        }
+        let old_stake = read_stake(&env, &reporter);
+        let new_stake = old_stake
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::InvalidStakeAmount));
+        let old_delegation = read_delegation(&env, &reporter, &delegator);
+        let new_delegation = old_delegation
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(&env, RegistryError::InvalidStakeAmount));
+        write_value(&env, &DataKey::Stake(reporter.clone()), new_stake);
+        settle_receipt(&env, &reporter, new_stake);
+        write_value(
+            &env,
+            &DataKey::Delegation(reporter.clone(), delegator.clone()),
+            new_delegation,
+        );
+        bump_instance(&env);
+        StakeChanged {
+            reporter: reporter.clone(),
+            old_stake,
+            new_stake,
+        }
+        .publish(&env);
+        DelegationChanged {
+            reporter,
+            delegator,
+            new_amount: new_delegation,
+        }
+        .publish(&env);
+        new_stake
+    }
+
+    /// Withdraw tracked stake that `delegator` locked on `reporter`'s behalf.
+    /// A delegator can only take back what it locked, so one delegator cannot
+    /// withdraw another's contribution.
+    ///
+    /// # Errors
+    /// * [`RegistryError::InvalidStakeAmount`] when `amount` is not positive
+    /// * [`RegistryError::InsufficientStake`] when `amount` is more than this
+    ///   delegator locked, or more than the reporter's tracked stake
+    ///
+    /// # Events
+    /// * [`StakeChanged`] then [`DelegationChanged`]
+    pub fn withdraw_delegated_stake(
+        env: Env,
+        delegator: Address,
+        reporter: Address,
+        amount: i128,
+    ) -> i128 {
+        delegator.require_auth();
+        if amount <= 0 {
+            panic_with_error!(&env, RegistryError::InvalidStakeAmount);
+        }
+        let old_delegation = read_delegation(&env, &reporter, &delegator);
+        if amount > old_delegation {
+            panic_with_error!(&env, RegistryError::InsufficientStake);
+        }
+        // `revoke` zeroes a reporter's tracked stake but cannot find and clear
+        // their delegations, so a delegation can outlive the stake it added
+        // to. Clamping at zero lets the delegator still clear their own
+        // record without driving the tracked stake negative.
+        let old_stake = read_stake(&env, &reporter);
+        let new_stake = old_stake.saturating_sub(amount).max(0);
+        let new_delegation = old_delegation - amount;
+        write_value(&env, &DataKey::Stake(reporter.clone()), new_stake);
+        settle_receipt(&env, &reporter, new_stake);
+        write_value(
+            &env,
+            &DataKey::Delegation(reporter.clone(), delegator.clone()),
+            new_delegation,
+        );
+        bump_instance(&env);
+        StakeChanged {
+            reporter: reporter.clone(),
+            old_stake,
+            new_stake,
+        }
+        .publish(&env);
+        DelegationChanged {
+            reporter,
+            delegator,
+            new_amount: new_delegation,
+        }
+        .publish(&env);
+        new_stake
+    }
+
+    /// The stake `delegator` currently has locked on `reporter`'s behalf.
+    pub fn delegated_stake_of(env: Env, reporter: Address, delegator: Address) -> i128 {
+        read_delegation(&env, &reporter, &delegator)
+    }
+
+    /// Deposit receipts `reporter` holds: one per unit of tracked stake, or
+    /// `0` when none. Receipts are proof of a stake record, not a claim on
+    /// funds: there is no transfer and the registry holds no money.
+    pub fn receipt_balance(env: Env, reporter: Address) -> i128 {
+        read_receipt(&env, &reporter)
+    }
+
+    /// Receipts outstanding across every reporter.
+    pub fn receipt_supply(env: Env) -> i128 {
+        read_receipt_supply(&env)
+    }
+
+    pub fn stake_of(env: Env, reporter: Address) -> i128 {
+        read_stake(&env, &reporter)
+    }
+
+    /// Replace a registered reporter's optional public metadata.
     pub fn update_reporter_metadata(
         env: Env,
         reporter: Address,
@@ -1019,6 +1287,21 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
+    /// A reporter's optional metadata, or `None` when they have published
+    /// none.
+    pub fn get_reporter_metadata(env: Env, reporter: Address) -> Option<ReporterMetadata> {
+        let key = DataKey::Metadata(reporter);
+        let metadata = env.storage().persistent().get::<_, ReporterMetadata>(&key);
+        if metadata.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        metadata
+    }
+
+    /// Rotate a registered reporter's published website URI without
+    /// disturbing their other metadata fields.
     pub fn update_reporter_uri(env: Env, reporter: Address, new_uri: String) {
         reporter.require_auth();
         require_registered(&env, &reporter);
@@ -1078,18 +1361,147 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
+    /// A reporter's self-assigned category tags, or an empty list.
+    pub fn get_reporter_tags(env: Env, reporter: Address) -> Vec<Symbol> {
+        let key = DataKey::Tags(reporter);
+        let tags = env.storage().persistent().get::<_, Vec<Symbol>>(&key);
+        if tags.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        tags.unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Every reporter address currently self-assigned to `tag`.
+    pub fn get_reporters_by_category(env: Env, tag: Symbol) -> Vec<Address> {
+        let key = DataKey::Category(tag);
+        let index = env.storage().persistent().get::<_, Vec<Address>>(&key);
+        if index.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        index.unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Set a registered reporter's on-chain display name.
     pub fn set_reporter_name(env: Env, reporter: Address, name: Symbol) {
         reporter.require_auth();
         require_registered(&env, &reporter);
-        write_persistent(&env, &DataKey::ReporterDisplayName(reporter.clone()), &name);
-        write_persistent(&env, &DataKey::DisplayName(reporter), &name);
+        let key = DataKey::ReporterDisplayName(reporter);
+        env.storage().persistent().set(&key, &name);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
     }
 
+    /// A reporter's display name, or `None` when they have not set one.
+    pub fn get_reporter_name(env: Env, reporter: Address) -> Option<Symbol> {
+        let key = DataKey::ReporterDisplayName(reporter);
+        let name = env.storage().persistent().get::<_, Symbol>(&key);
+        if name.is_some() {
+            env.storage()
+                .persistent()
+                .get::<_, bool>(&suspend_key)
+                .unwrap_or(false)
+            {
+                return InactivityStatus::Suspended;
+            }
+            env.storage().persistent().set(&suspend_key, &true);
+            env.storage().persistent().extend_ttl(
+                &suspend_key,
+                PERSISTENT_THRESHOLD,
+                PERSISTENT_EXTEND_TO,
+            );
+            env.storage().persistent().remove(&warned_key);
+            bump_instance(&env);
+            ReporterInactivitySuspended {
+                reporter,
+                last_active_at,
+                suspended_at: now,
+            }
+            .publish(&env);
+            return InactivityStatus::Suspended;
+        }
+
+        if warning > 0 {
+            let warning_at = threshold.saturating_sub(warning);
+            if idle >= warning_at {
+                if !env
+                    .storage()
+                    .persistent()
+                    .get::<_, bool>(&warned_key)
+                    .unwrap_or(false)
+                {
+                    env.storage().persistent().set(&warned_key, &true);
+                    env.storage().persistent().extend_ttl(
+                        &warned_key,
+                        PERSISTENT_THRESHOLD,
+                        PERSISTENT_EXTEND_TO,
+                    );
+                    bump_instance(&env);
+                    ReporterInactivityWarning {
+                        reporter,
+                        last_active_at,
+                        suspend_at: last_active_at.saturating_add(threshold),
+                    }
+                    .publish(&env);
+                }
+                return InactivityStatus::Warning;
+            }
+        }
+
+        if env.storage().persistent().has(&warned_key) {
+            env.storage().persistent().remove(&warned_key);
+        }
+        InactivityStatus::Active
+    }
+
+    pub fn role_of(env: Env, reporter: Address) -> Option<Role> {
+        if Self::is_reporter_suspended(env.clone(), reporter.clone()) {
+            return None;
+        }
+        Self::get_reporter(env, reporter).map(|info| info.role)
+    }
+
+    /// Return the full reporter record for `reporter`, or `None` if not
+    /// registered.
+    pub fn get_reporter(env: Env, reporter: Address) -> Option<ReporterInfo> {
+        let key = DataKey::Reporter(reporter);
+        let info = env.storage().persistent().get::<_, ReporterInfo>(&key);
+        if info.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        info
+    }
+
+    /// Up to `min(limit, 100)` indexed reporters from position `start`.
+    pub fn reporters(env: Env, start: u32, limit: u32) -> Vec<Address> {
+        let index = read_index(&env);
+        let len = index.len();
+        if start >= len {
+            return Vec::new(&env);
+        }
+        let end = start
+            .saturating_add(limit.min(MAX_REPORTERS_PAGE_LIMIT))
+            .min(len);
+        index.slice(start..end)
+    }
+
+    /// Set or update the Unix-timestamp after which `reporter` is considered
+    /// inactive.
     pub fn set_expiry(env: Env, reporter: Address, expires_at: u64) {
         admin(&env).require_auth();
         require_registered(&env, &reporter);
-        write_persistent(&env, &DataKey::Expiry(reporter.clone()), &expires_at);
+        let key = DataKey::Expiry(reporter.clone());
+        env.storage().persistent().set(&key, &expires_at);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
         ReporterExpirySet {
             reporter,
@@ -1098,6 +1510,12 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
+    /// The registry-level cap on how many reporters one asset may hold.
+    pub fn max_reporters(env: Env) -> u32 {
+        configured_max_reporters(&env)
+    }
+
+    /// Set the per-asset reporter cap.
     pub fn set_max_reporters(env: Env, max: u32) {
         admin(&env).require_auth();
         if max == 0 {
@@ -1108,25 +1526,25 @@ impl ReporterRegistry {
         MaxReportersSet { max }.publish(&env);
     }
 
-    /// Set the probation window (seconds) for newly registered reporters.
-    /// Zero disables probation.
-    pub fn set_probation_period(env: Env, period_secs: u64) {
-        admin(&env).require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::ProbationPeriod, &period_secs);
-        bump_instance(&env);
-        ProbationPeriodSet { period_secs }.publish(&env);
+    /// Returns `true` when `reporter` exists and is not expired or suspended.
+    pub fn is_reporter_active(env: Env, reporter: Address) -> bool {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Reporter(reporter.clone()))
+        {
+            return false;
+        }
+        if Self::is_reporter_suspended(env.clone(), reporter.clone()) {
+            return false;
+        }
+        let key = DataKey::Expiry(reporter);
+        match env.storage().persistent().get::<_, u64>(&key) {
+            None => true,
+            Some(expires_at) => env.ledger().timestamp() < expires_at,
+        }
     }
 
-    /// Transfer admin rights to `new_admin`. Requires both current and new
-    /// admin to authorise.
-    ///
-    /// # Arguments
-    /// * `new_admin` - the address that will become administrator
-    ///
-    /// # Events
-    /// * [`AdminTransferred`] on success
     pub fn transfer_admin(env: Env, new_admin: Address) {
         admin(&env).require_auth();
         new_admin.require_auth();
@@ -1135,8 +1553,7 @@ impl ReporterRegistry {
         AdminTransferred { new_admin }.publish(&env);
     }
 
-    /// Propose a wasm hash for installation after the upgrade delay. A new
-    /// proposal replaces any pending one and restarts the clock.
+    /// Propose a wasm hash for installation after the upgrade delay.
     pub fn propose_upgrade(env: Env, wasm_hash: BytesN<32>) {
         admin(&env).require_auth();
         let executable_at_ledger = env
@@ -1193,6 +1610,19 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        let proposed = pending(&env);
+        if proposed.is_some() {
+            bump_instance(&env);
+        }
+        proposed
+    }
+
+    pub fn version(_env: Env) -> u32 {
+        VERSION
+    }
+
+    /// Assign an explicit access tier to `assignee`. Requires admin auth.
     pub fn assign_role(env: Env, assignee: Address, tier: RegistryRole) {
         admin(&env).require_auth();
         write_persistent(&env, &DataKey::AccessRole(assignee.clone()), &tier);
@@ -1200,15 +1630,8 @@ impl ReporterRegistry {
         RoleAssigned { assignee, tier }.publish(&env);
     }
 
-    pub fn revoke_role(env: Env, assignee: Address) {
-        admin(&env).require_auth();
-        env.storage()
-            .persistent()
-            .remove(&DataKey::AccessRole(assignee.clone()));
-        bump_instance(&env);
-        RoleRevoked { assignee }.publish(&env);
-    }
-
+    /// Set the number of distinct watchers that must dispute a report within
+    /// the holding period to automatically reject it.
     pub fn set_dispute_quorum(env: Env, quorum: u32) {
         admin(&env).require_auth();
         if quorum == 0 {
@@ -1221,6 +1644,66 @@ impl ReporterRegistry {
         DisputeQuorumSet { quorum }.publish(&env);
     }
 
+    /// Current dispute quorum (defaults to 1).
+    pub fn dispute_quorum(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::DisputeQuorum)
+            .unwrap_or(1)
+    }
+
+    /// `true` when `report_id` has a dispute that reached the rejection quorum.
+    pub fn dispute_confirmed(env: Env, report_id: BytesN<32>) -> bool {
+        let key = DataKey::Dispute(report_id);
+        match env.storage().persistent().get::<_, DisputeRecord>(&key) {
+            Some(record) => {
+                env.storage().persistent().extend_ttl(
+                    &key,
+                    PERSISTENT_THRESHOLD,
+                    PERSISTENT_EXTEND_TO,
+                );
+                record.status == DisputeStatus::Rejected
+            }
+            None => false,
+        }
+    }
+
+    /// Name the contract allowed to slash reporter stakes.
+    pub fn set_slash_authority(env: Env, authority: Address) {
+        admin(&env).require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::SlashAuthority, &authority);
+        bump_instance(&env);
+    }
+
+    /// The configured slash authority, if any.
+    pub fn slash_authority(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::SlashAuthority)
+    }
+
+    /// Reduce a reporter's tracked stake on behalf of the configured slash
+    /// authority. Emits the standard `StakeChanged` event.
+    pub fn slash_stake(env: Env, caller: Address, reporter: Address, amount: i128) -> i128 {
+        caller.require_auth();
+        let authority: Option<Address> = env.storage().instance().get(&DataKey::SlashAuthority);
+        if authority != Some(caller) {
+            panic_with_error!(&env, RegistryError::NotSlashAuthority);
+        }
+        require_registered(&env, &reporter);
+        if amount <= 0 {
+            panic_with_error!(&env, RegistryError::InvalidStakeAmount);
+        }
+        let old_stake = read_stake(&env, &reporter);
+        if amount > old_stake {
+            panic_with_error!(&env, RegistryError::InsufficientStake);
+        }
+        let new_stake = old_stake - amount;
+        write_stake(&env, &reporter, old_stake, new_stake);
+        new_stake
+    }
+
+    /// Record a watcher's dispute against `report_id`.
     pub fn dispute_report(env: Env, watcher: Address, report_id: BytesN<32>) -> DisputeStatus {
         watcher.require_auth();
         let now = env.ledger().timestamp();
@@ -1255,7 +1738,10 @@ impl ReporterRegistry {
         if dispute_count >= quorum {
             record.status = DisputeStatus::Rejected;
         }
-        write_persistent(&env, &key, &record);
+        env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
         ReportDisputed {
             report_id: report_id.clone(),
@@ -1273,6 +1759,7 @@ impl ReporterRegistry {
         record.status
     }
 
+    /// Name the coverage-ledger contract trusted to report outcomes.
     pub fn set_ledger(env: Env, ledger: Address) {
         admin(&env).require_auth();
         env.storage().instance().set(&DataKey::Ledger, &ledger);
@@ -1280,6 +1767,13 @@ impl ReporterRegistry {
         LedgerSet { ledger }.publish(&env);
     }
 
+    /// The coverage-ledger contract trusted for reputation reporting, if set.
+    pub fn ledger(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Ledger)
+    }
+
+    /// Adjust a reporter's reputation score: `+1` for an accepted report,
+    /// `-1` for a disputed or retracted one.
     pub fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool) {
         let trusted: Option<Address> = env.storage().instance().get(&DataKey::Ledger);
         if trusted != Some(ledger.clone()) {
@@ -1302,4 +1796,134 @@ impl ReporterRegistry {
         }
         .publish(&env);
     }
+
+    /// Remove the explicit access tier of `assignee`. Requires admin auth.
+    pub fn revoke_role(env: Env, assignee: Address) {
+        admin(&env).require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AccessRole(assignee.clone()));
+        bump_instance(&env);
+        RoleRevoked { assignee }.publish(&env);
+    }
+
+    /// Return the access tier of `address`.
+    pub fn access_tier(env: Env, address: Address) -> Option<RegistryRole> {
+        let key = DataKey::AccessRole(address.clone());
+        if let Some(tier) = env.storage().persistent().get::<_, RegistryRole>(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+            return Some(tier);
+        }
+        if env.storage().persistent().has(&DataKey::Reporter(address)) {
+            return Some(RegistryRole::Reporter);
+        }
+        None
+    }
+
+    /// Return the dispute record for `report_id`, if any.
+    pub fn get_dispute(env: Env, report_id: BytesN<32>) -> Option<DisputeRecord> {
+        let key = DataKey::Dispute(report_id);
+        let record = env.storage().persistent().get::<_, DisputeRecord>(&key);
+        if record.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        record
+    }
+
+    /// A reporter's reputation score, or `0` when no outcome has ever been
+    /// recorded for them.
+    pub fn get_reporter_score(env: Env, reporter: Address) -> i32 {
+        effective_score(&env, &reporter)
+    }
+
+    /// The reporter's score as stored, before any decay. `get_reporter_score`
+    /// is what callers should judge a reporter by; this is here to show where
+    /// a decayed figure came from.
+    pub fn stored_reporter_score(env: Env, reporter: Address) -> i32 {
+        read_score(&env, &reporter)
+    }
+
+    /// Temporarily lock a registered reporter for `duration_secs` seconds.
+    pub fn suspend_reporter(env: Env, reporter: Address, duration_secs: u64) {
+        admin(&env).require_auth();
+        require_registered(&env, &reporter);
+        if duration_secs == 0 {
+            panic_with_error!(&env, RegistryError::InvalidSuspensionDuration);
+        }
+        let until = env.ledger().timestamp().saturating_add(duration_secs);
+        let key = DataKey::Suspension(reporter.clone());
+        env.storage().persistent().set(&key, &until);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        bump_instance(&env);
+        ReporterSuspended { reporter, until }.publish(&env);
+    }
+
+    /// Lift a reporter's suspension early. Idempotent.
+    pub fn unsuspend_reporter(env: Env, reporter: Address) {
+        admin(&env).require_auth();
+        require_registered(&env, &reporter);
+        let key = DataKey::Suspension(reporter.clone());
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().remove(&key);
+            bump_instance(&env);
+            ReporterUnsuspended { reporter }.publish(&env);
+        }
+    }
+
+    /// `true` while `reporter` is registered and their suspension has not
+    /// expired.
+    pub fn is_reporter_suspended(env: Env, reporter: Address) -> bool {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Reporter(reporter.clone()))
+        {
+            return false;
+        }
+        let key = DataKey::Suspension(reporter);
+        match env.storage().persistent().get::<_, u64>(&key) {
+            Some(until) => {
+                env.storage().persistent().extend_ttl(
+                    &key,
+                    PERSISTENT_THRESHOLD,
+                    PERSISTENT_EXTEND_TO,
+                );
+                until > env.ledger().timestamp()
+            }
+            None => false,
+        }
+    }
+
+    /// The Unix timestamp at which an active suspension ends.
+    pub fn suspension_until(env: Env, reporter: Address) -> Option<u64> {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Reporter(reporter.clone()))
+        {
+            return None;
+        }
+        let key = DataKey::Suspension(reporter);
+        let until = env.storage().persistent().get::<_, u64>(&key)?;
+        if until <= env.ledger().timestamp() {
+            return None;
+        }
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        Some(until)
+    }
 }
+
+#[cfg(test)]
+mod slash_test;
+#[cfg(test)]
+mod suspension_test;
+#[cfg(test)]
+mod test;

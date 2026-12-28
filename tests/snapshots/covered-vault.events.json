@@ -63,7 +63,111 @@
         "<account>"
       ],
       "data": {
-        "amount": 100000000
+        "amount": 100000000,
+        "balance_after": 290000000
+      }
+    },
+    {
+      "name": "reserve_snapshot_recorded",
+      "topics": [
+        "reserve_snapshot_recorded",
+        "<contract>"
+      ],
+      "data": {
+        "ledger": 1000,
+        "total_reserves": 290000000
+      }
+    },
+    {
+      "name": "thresholds_updated",
+      "topics": [
+        "thresholds_updated"
+      ],
+      "data": {
+        "new_max_age": 86400,
+        "new_min_bps": 9000,
+        "new_min_tier": 2,
+        "old_max_age": 86400,
+        "old_min_bps": 10000,
+        "old_min_tier": 2
+      }
+    },
+    {
+      "name": "slash_config_set",
+      "topics": [
+        "slash_config_set"
+      ],
+      "data": {
+        "slash_bps": 2500
+      }
+    },
+    {
+      "name": "reporter_slashed",
+      "topics": [
+        "reporter_slashed",
+        "<account>",
+        "<bytes32>"
+      ],
+      "data": {
+        "amount": 250,
+        "remaining_stake": 750
+      }
+    },
+    {
+      "name": "vault_admin_proposed",
+      "topics": [
+        "vault_admin_proposed",
+        "<account>"
+      ],
+      "data": {}
+    },
+    {
+      "name": "vault_admin_transferred",
+      "topics": [
+        "vault_admin_transferred",
+        "<account>",
+        "<account>"
+      ],
+      "data": {}
+    },
+    {
+      "name": "coverage_floor_updated",
+      "topics": [
+        "coverage_floor_updated"
+      ],
+      "data": {
+        "new_floor_bps": 10500,
+        "old_floor_bps": 10000
+      }
+    },
+    {
+      "name": "asset_at_risk",
+      "topics": [
+        "asset_at_risk",
+        "<contract>"
+      ],
+      "data": {
+        "bps": 10000
+      }
+    },
+    {
+      "name": "coverage_floor_updated",
+      "topics": [
+        "coverage_floor_updated"
+      ],
+      "data": {
+        "new_floor_bps": 9000,
+        "old_floor_bps": 10500
+      }
+    },
+    {
+      "name": "asset_recovered",
+      "topics": [
+        "asset_recovered",
+        "<contract>"
+      ],
+      "data": {
+        "bps": 10000
       }
     }
   ]

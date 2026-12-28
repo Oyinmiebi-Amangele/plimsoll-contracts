@@ -198,6 +198,44 @@ of reserve evidence is stored for that reporter's report.
 Raised by a third party's `challenge_report` against a stale report. The report
 stops counting until its reporter posts a newer figure or retracts it.
 
+### `asset_frozen`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `asset_frozen` | `Symbol` |
+| topic 1 | `sac` | `Address` (contract) |
+
+No data map. Raised by `freeze_asset` after new posts for the asset are halted.
+
+### `asset_unfrozen`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `asset_unfrozen` | `Symbol` |
+| topic 1 | `sac` | `Address` (contract) |
+
+No data map. Raised by `unfreeze_asset` after posting is restored.
+
+### `asset_coverage_window_set`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `asset_coverage_window_set` | `Symbol` |
+| topic 1 | `sac` | `Address` (contract) |
+| data | `max_age_secs` | `u64` |
+
+Raised by `set_asset_coverage_window` after storing the per-asset override.
+
+### `asset_coverage_window_cleared`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `asset_coverage_window_cleared` | `Symbol` |
+| topic 1 | `sac` | `Address` (contract) |
+
+No data map. Raised by `clear_asset_coverage_window` after restoring the global
+`max_age`.
+
 ### `admin_transferred`
 
 | | Name | Type |
@@ -463,163 +501,62 @@ Raised by `migrate` on the old vault after its balances and tokens move to
 Raised by `import_migration` on the destination vault after it accepts the
 old vault's config and balances. Each vault imports at most once.
 
-### `reserve_approval_changed`
+### `reporter_suspended`
 
 | | Name | Type |
 | --- | --- | --- |
-| topic 0 | `reserve_approval_changed` | `Symbol` |
-| topic 1 | `asset` | `Address` |
-| data | `approved` | `bool` |
-
-Raised by `set_approved_reserve` when the approved set actually changes;
-setting the state an asset already has emits nothing. No testnet example yet.
-
-### `reserve_whitelist_toggled`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reserve_whitelist_toggled` | `Symbol` |
-| data | `enabled` | `bool` |
-
-Raised when the admin turns denomination-whitelist enforcement on or off.
-No testnet example yet.
-
-### `reserve_snapshot_recorded`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reserve_snapshot_recorded` | `Symbol` |
-| topic 1 | `asset` | `Address` (contract) |
-| data | `total_reserves` | `i128` |
-| data | `ledger` | `u32` |
-
-Raised whenever the vault records a reserve snapshot: after every deposit
-and withdrawal, and on an admin's `record_reserve_snapshot()`. Only the most
-recent 32 ledgers are retained on-chain. No testnet example yet.
-
-### `paused`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `paused` | `Symbol` |
-| topic 1 | `by` | `Address` |
-
-No data map. Raised by the admin-only `pause`, which freezes this vault: deposits
-and withdrawals are rejected with `VaultError::Paused` until `unpause` is called.
-The pause is per-vault and does not touch the coverage ledger or any other vault.
-Idempotent: calling `pause` while already paused still emits the event. No
-testnet example yet.
-
-### `unpaused`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `unpaused` | `Symbol` |
-| topic 1 | `by` | `Address` |
-
-No data map. Raised by the admin-only `unpause`, which lifts a previously
-asserted freeze and restores deposits and withdrawals. Idempotent. No testnet
-example yet.
-
-## Additional coverage-ledger events (issue #299)
-
-### `aggregation_strategy_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `aggregation_strategy_set` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| data | `strategy` | `u32` (`0` Freshest, `1` Median, `2` Mean, `3` Min) |
-
-Raised by `coverage-ledger.set_aggregation_strategy`, which requires the admin
-and a listed asset. It changes how `coverage` combines counting reports for
-that asset; `Freshest` is the default and preserves the original behaviour.
-
-## Additional reporter-registry events (issue #296)
-
-### `reporter_endorsed`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reporter_endorsed` | `Symbol` |
-| topic 1 | `applicant` | `Address` (account) |
-| topic 2 | `endorser` | `Address` (account) |
-| data | `endorsement_count` | `u32` (valid endorsements after this call) |
-
-Raised by `endorse` when a registered reporter vouches for a pending applicant.
-
-### `endorsement_withdrawn`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `endorsement_withdrawn` | `Symbol` |
-| topic 1 | `applicant` | `Address` (account) |
-| topic 2 | `endorser` | `Address` (account) |
-| data | `endorsement_count` | `u32` (valid endorsements after this call) |
-
-Raised by `withdraw_endorsement` when an endorser removes their vouch.
-
-### `endorsement_threshold_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `endorsement_threshold_set` | `Symbol` |
-| topic 1 | `threshold` | `u32` |
-
-Raised by `set_endorsement_threshold`; `0` disables the confirmation
-requirement.
-
-## Additional covered-vault events (issue #284)
-
-### `coverage_floor_updated`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `coverage_floor_updated` | `Symbol` |
-| data | `old_floor_bps` | `u32` |
-| data | `new_floor_bps` | `u32` |
-
-Raised by `set_coverage_floor`.
-
-### `asset_at_risk`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_at_risk` | `Symbol` |
-| topic 1 | `asset` | `Address` (contract) |
-| data | `bps` | `u32` (coverage when the asset was marked) |
-
-Raised by `sync_at_risk` on the transition from healthy to at-risk: current
-coverage is below the configured floor, or no figure exists.
-
-### `asset_recovered`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_recovered` | `Symbol` |
-| topic 1 | `asset` | `Address` (contract) |
-| data | `bps` | `u32` (coverage when the asset recovered) |
-
-Raised by `sync_at_risk` on the transition from at-risk back to healthy.
-
-### `stake_locked`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `stake_locked` | `Symbol` |
-| topic 1 | `account` | `Address` |
+| topic 0 | `reporter_suspended` | `Symbol` |
+| topic 1 | `reporter` | `Address` |
 | data | `until` | `u64` |
 
-Emitted when the ledger admin locks an account's stake until `until`.
+Raised by `suspend_reporter` after the suspension timestamp is stored. `until`
+is the Unix timestamp, in seconds, at which the suspension ends.
 
-### `stake_unlocked`
+### `reporter_unsuspended`
 
 | | Name | Type |
 | --- | --- | --- |
-| topic 0 | `stake_unlocked` | `Symbol` |
-| topic 1 | `account` | `Address` |
+| topic 0 | `reporter_unsuspended` | `Symbol` |
+| topic 1 | `reporter` | `Address` |
 
-No data map. Emitted when the ledger admin lifts a stake lock early.
+No data map. Raised by `unsuspend_reporter` when an existing suspension is
+removed before its expiry.
+
+### `thresholds_updated`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `thresholds_updated` | `Symbol` |
+| data | `old_min_bps` | `u32` |
+| data | `old_max_age` | `u64` |
+| data | `old_min_tier` | `Tier` |
+| data | `new_min_bps` | `u32` |
+| data | `new_max_age` | `u64` |
+| data | `new_min_tier` | `Tier` |
+
+Raised by `update_thresholds` after the stored config is replaced atomically.
+
+### `slash_config_set`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `slash_config_set` | `Symbol` |
+| data | `slash_bps` | `u32` |
+
+Raised by `set_slash_config` after storing the slash fraction.
+
+### `reporter_slashed`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `reporter_slashed` | `Symbol` |
+| topic 1 | `reporter` | `Address` |
+| topic 2 | `report_id` | `BytesN<32>` |
+| data | `amount` | `i128` |
+| data | `remaining_stake` | `i128` |
+
+Raised by `slash_reporter` after the registry stake is reduced for a confirmed
+dispute.
 
 ## Reading these events
 

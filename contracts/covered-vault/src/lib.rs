@@ -1,10 +1,10 @@
 //! Reference consumer: a single-asset deposit vault that refuses deposits
-//! while the asset is not covered according to the coverage ledger.
-//! Withdrawals are never coverage-gated; large withdrawals require a second
-//! approver and an admin-configured delay can be applied.
+//! while the asset is not covered according to the coverage ledger. Large
+//! withdrawals require a secondary approver, regardless of coverage status.
+//! The vault also exposes a stake-slashing path for reports whose disputes
+//! have been confirmed by the reporter registry.
 #![no_std]
 #![allow(clippy::too_many_arguments)]
-#![allow(clippy::needless_borrows_for_generic_args)]
 
 mod audit;
 mod health;
@@ -12,15 +12,18 @@ mod health;
 pub use audit::{AuditAction, AuditEntry};
 
 use plimsoll_types::{
-    CoverageLedgerClient, Tier, VaultBalance, VaultMigration, VaultMigrationClient,
-    INSTANCE_EXTEND_TO, INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
+    coverage_bps, CoverageLedgerClient, RegistryClient, Tier, INSTANCE_EXTEND_TO,
+    INSTANCE_THRESHOLD, PERSISTENT_EXTEND_TO, PERSISTENT_THRESHOLD,
 };
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
-    Address, Env, Executable, Vec,
+    contract, contracterror, contractevent, contractimpl, contractmeta, contracttype,
+    panic_with_error, token, Address, BytesN, Env,
 };
 
-const VERSION: u32 = 1;
+/// Contract version. Increment on every behavioural change.
+const VERSION: u32 = 2;
+/// Denominator for basis-point calculations.
+const BPS_DENOMINATOR: i128 = 10_000;
 
 contractmeta!(key = "description", val = "Plimsoll Covered Vault");
 contractmeta!(
@@ -58,40 +61,18 @@ pub(crate) enum DataKey {
     MigratedTo,
     MigratedFrom,
     Balance(Address),
-    WithdrawalQueue,
     PendingAdmin,
     WithdrawalDelay,
     PendingWithdrawal(Address),
-    /// Whether the reserve denomination whitelist gates deposits. Absent
-    /// means disabled, so vaults deployed before the whitelist keep
-    /// accepting their configured asset until an admin opts in.
-    ReserveWhitelistEnabled,
-    /// One approved reserve denomination.
-    ApprovedReserve(Address),
-    /// Bounded ring of recent reserve snapshots, oldest first.
-    ReserveSnapshots,
-    /// Minimum coverage ratio (bps) the asset must keep to stay healthy.
-    /// Absent means `VaultConfig::min_bps`.
-    CoverageFloor,
-    /// Whether the asset is currently marked at-risk. Absent means healthy.
-    AtRisk,
-    /// Timestamp until which an account's stake is locked from withdrawal.
-    Lock(Address),
-    /// Fee taken from each deposit, in basis points. Absent means none.
-    FeeBps,
-    /// The address a deposit fee is paid to.
-    FeeRecipient,
+    SlashBps,
+    Slashed(BytesN<32>),
 }
 
-/// The vault's reserve position as recorded at one ledger: the configured
-/// asset and the vault's whole token balance at that moment.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReserveSnapshot {
-    pub asset: Address,
-    pub total_reserves: i128,
-    pub ledger: u32,
-    pub timestamp: u64,
+struct PendingWithdrawal {
+    amount: i128,
+    available_at: u64,
 }
 
 #[contracterror]
@@ -102,10 +83,15 @@ pub enum VaultError {
     NotCovered = 2,
     InsufficientBalance = 3,
     InvalidThreshold = 4,
-    NoPendingAdmin = 5,
-    InvalidDelay = 6,
-    NoPendingWithdrawal = 7,
-    WithdrawalDelayNotElapsed = 8,
+    NoPendingWithdrawal = 5,
+    WithdrawalDelayNotElapsed = 6,
+    NoPendingAdmin = 7,
+    InvalidDelay = 8,
+    Unauthorized = 9,
+    InvalidSlashConfig = 10,
+    DisputeNotConfirmed = 11,
+    InvalidSlashAmount = 12,
+    AlreadySlashed = 13,
 }
 
 #[contractevent]
@@ -187,6 +173,23 @@ pub struct ThresholdsUpdated {
     pub new_min_tier: Tier,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlashConfigSet {
+    pub slash_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReporterSlashed {
+    #[topic]
+    pub reporter: Address,
+    #[topic]
+    pub report_id: BytesN<32>,
+    pub amount: i128,
+    pub remaining_stake: i128,
+}
+
 #[contract]
 pub struct CoveredVault;
 
@@ -210,72 +213,8 @@ pub(crate) fn config(env: &Env) -> VaultConfig {
         .expect("config is set in the constructor")
 }
 
-fn balance_of(env: &Env, who: &Address) -> i128 {
-    let key = DataKey::Balance(who.clone());
-    let balance = env.storage().persistent().get::<_, i128>(&key);
-    if balance.is_some() {
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-    }
-    balance.unwrap_or(0)
-}
-
-fn set_balance(env: &Env, who: &Address, amount: i128) {
-    let key = DataKey::Balance(who.clone());
-    if amount == 0 {
-        env.storage().persistent().remove(&key);
-        return;
-    }
-    env.storage().persistent().set(&key, &amount);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-}
-
-fn read_withdrawal_queue(env: &Env) -> Vec<WithdrawalRequest> {
-    env.storage()
-        .persistent()
-        .get::<_, Vec<WithdrawalRequest>>(&DataKey::WithdrawalQueue)
-        .unwrap_or_else(|| Vec::new(env))
-}
-
-fn write_withdrawal_queue(env: &Env, queue: &Vec<WithdrawalRequest>) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::WithdrawalQueue, queue);
-    env.storage().persistent().extend_ttl(
-        &DataKey::WithdrawalQueue,
-        PERSISTENT_THRESHOLD,
-        PERSISTENT_EXTEND_TO,
-    );
-}
-
-fn add_withdrawal_request(env: &Env, requester: Address, amount: i128, unlock_ledger: u32) {
-    let mut queue = read_withdrawal_queue(env);
-    queue.push_back(WithdrawalRequest {
-        requester,
-        amount,
-        unlock_ledger,
-    });
-    write_withdrawal_queue(env, &queue);
-}
-
-fn get_withdrawal_queue(env: &Env, cursor: Option<u32>, limit: u32) -> Vec<(Address, i128, u32)> {
-    let queue = read_withdrawal_queue(env);
-    let start = cursor.unwrap_or(0);
-    let page = limit.min(50u32);
-    let mut out: Vec<(Address, i128, u32)> = Vec::new(env);
-    let mut i = 0u32;
-    while i < queue.len() && out.len() < page {
-        if i >= start {
-            if let Some(req) = queue.get(i) {
-                out.push_back((req.requester.clone(), req.amount, req.unlock_ledger));
-            }
-        }
-        i += 1;
-    }
-    out
+fn pending_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::PendingAdmin)
 }
 
 fn pending_admin(env: &Env) -> Option<Address> {
@@ -292,9 +231,119 @@ fn is_open(env: &Env, cfg: &VaultConfig) -> bool {
     )
 }
 
+fn balance_of(env: &Env, who: &Address) -> i128 {
+    let key = DataKey::Balance(who.clone());
+    let balance = env.storage().persistent().get::<_, i128>(&key);
+    if balance.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    balance.unwrap_or(0)
+}
+
+fn lock_until(env: &Env, account: &Address) -> Option<u64> {
+    let key = DataKey::Lock(account.clone());
+    let until = env.storage().persistent().get::<_, u64>(&key);
+    if until.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    until
+}
+
+/// Panic unless the coverage ledger's admin authorised the call. Stake locks
+/// are a protocol-level action, so they answer to the ledger admin rather
+/// than the vault's own admin.
+fn require_ledger_admin(env: &Env) {
+    let cfg = config(env);
+    CoverageLedgerClient::new(env, &cfg.ledger)
+        .admin()
+        .require_auth();
+}
+
+/// Panic when `account` is inside a stake lock. Applied wherever funds leave
+/// the vault.
+fn require_not_locked(env: &Env, account: &Address) {
+    if let Some(until) = lock_until(env, account) {
+        if env.ledger().timestamp() < until {
+            panic_with_error!(env, VaultError::StakeLocked);
+        }
+    }
+}
+
+fn withdrawal_delay(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::WithdrawalDelay)
+        .unwrap_or(0)
+}
+
+fn pending_withdrawal(env: &Env, who: &Address) -> Option<PendingWithdrawal> {
+    let key = DataKey::PendingWithdrawal(who.clone());
+    let pending = env.storage().persistent().get(&key);
+    if pending.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    pending
+}
+
+fn set_balance(env: &Env, who: &Address, amount: i128) {
+    let key = DataKey::Balance(who.clone());
+    if amount == 0 {
+        env.storage().persistent().remove(&key);
+        return;
+    }
+    env.storage().persistent().set(&key, &amount);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+}
+
+fn require_admin(env: &Env, candidate: &Address) {
+    candidate.require_auth();
+    if candidate != &admin(env) {
+        panic_with_error!(env, VaultError::Unauthorized);
+    }
+}
+
+fn slash_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::SlashBps)
+        .unwrap_or(0)
+}
+
 #[contractimpl]
 #[allow(clippy::too_many_arguments)]
 impl CoveredVault {
+    /// Informational only. The gate still evaluates its own policy.
+    pub fn health_score(env: Env) -> Option<u32> {
+        let cfg = config(&env);
+        let coverage =
+            CoverageLedgerClient::new(&env, &cfg.ledger).coverage(&cfg.asset, &cfg.min_tier)?;
+        if coverage.supply <= 0 || coverage.reserves < 0 {
+            return None;
+        }
+        let quality = match coverage.tier {
+            Tier::AuditorSigned => 100,
+            Tier::IssuerSigned => 80,
+            Tier::Transcribed => 60,
+        };
+        health::score(
+            env.ledger().timestamp(),
+            cfg.max_age,
+            coverage.supply_timestamp,
+            coverage.report_as_of,
+            coverage.bps,
+            quality,
+        )
+    }
+
+    /// Initialises the vault.
     pub fn __constructor(
         env: Env,
         ledger: Address,
@@ -325,8 +374,16 @@ impl CoveredVault {
         admin(&env)
     }
 
-    pub fn update_thresholds(env: Env, min_bps: u32, max_age: u64, min_tier: Tier) {
-        admin(&env).require_auth();
+    /// Replace `min_bps`, `max_age`, and `min_tier` atomically. Only the
+    /// stored admin may call this.
+    pub fn update_thresholds(
+        env: Env,
+        caller: Address,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+    ) {
+        require_admin(&env, &caller);
         let mut cfg = config(&env);
         let old_min_bps = cfg.min_bps;
         let old_max_age = cfg.max_age;
@@ -347,6 +404,36 @@ impl CoveredVault {
         .publish(&env);
     }
 
+    /// Set the fee taken from each deposit, in basis points, and the address
+    /// that receives it. Admin-gated; at most `MAX_FEE_BPS = 1_000` (10%).
+    ///
+    /// # Errors
+    /// * [`VaultError::InvalidFee`] when `fee_bps` is above `MAX_FEE_BPS`
+    pub fn set_fee(env: Env, fee_bps: u32, recipient: Address) {
+        config(&env).admin.require_auth();
+        if fee_bps > MAX_FEE_BPS {
+            panic_with_error!(&env, VaultError::InvalidFee);
+        }
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::FeeRecipient, &recipient);
+        bump_instance(&env);
+        FeeSet { recipient, fee_bps }.publish(&env);
+    }
+
+    /// The fee taken from each deposit, in basis points; `0` when it was never
+    /// set.
+    pub fn fee_bps(env: Env) -> u32 {
+        stored_fee_bps(&env)
+    }
+
+    /// The address that receives the fee, or `None` when it was never set.
+    pub fn fee_recipient(env: Env) -> Option<Address> {
+        stored_fee_recipient(&env)
+    }
+
+    /// Accept a deposit from `from` while coverage is open.
     pub fn deposit(env: Env, from: Address, amount: i128) -> i128 {
         from.require_auth();
         if env
@@ -419,6 +506,8 @@ impl CoveredVault {
         new_balance
     }
 
+    /// Withdraw `amount` from the caller's vault balance immediately. Never
+    /// blocked by coverage — users can always exit regardless of status.
     pub fn withdraw(env: Env, to: Address, amount: i128) -> i128 {
         to.require_auth();
         if amount <= 0 {
@@ -449,12 +538,13 @@ impl CoveredVault {
         new_balance
     }
 
+    /// Queue a withdrawal for execution after the configured delay.
     pub fn request_withdraw(env: Env, to: Address, amount: i128) -> u64 {
         to.require_auth();
-        require_not_paused(&env);
         if amount <= 0 {
             panic_with_error!(&env, VaultError::InvalidAmount);
         }
+        let cfg = config(&env);
         let current = balance_of(&env, &to);
         if amount > current {
             panic_with_error!(&env, VaultError::InsufficientBalance);
@@ -487,7 +577,7 @@ impl CoveredVault {
         available_at
     }
 
-    /// Execute a previously requested withdrawal.
+    /// Execute a queued withdrawal once its delay has elapsed.
     pub fn execute_withdraw(env: Env, to: Address) -> i128 {
         to.require_auth();
         require_not_paused(&env);
@@ -548,7 +638,8 @@ impl CoveredVault {
         balance_of(&env, &of)
     }
 
-    /// The vault's actual token balance, read from the asset's SAC.
+    /// The vault's actual on-chain token balance, read straight from the
+    /// asset's SAC rather than the internally tracked per-depositor sum.
     pub fn get_balance(env: Env) -> i128 {
         let cfg = config(&env);
         token::TokenClient::new(&env, &cfg.asset).balance(&env.current_contract_address())
@@ -633,20 +724,6 @@ impl CoveredVault {
         u128::from(coverage_bps(new_reserves, supply))
     }
 
-    pub fn add_withdrawal_request(env: Env, requester: Address, amount: i128, unlock_ledger: u32) {
-        requester.require_auth();
-        audit::record(&env, AuditAction::WithdrawalQueued, &requester, amount);
-        add_withdrawal_request(&env, requester, amount, unlock_ledger);
-    }
-
-    pub fn get_withdrawal_queue(
-        env: Env,
-        cursor: Option<u32>,
-        limit: u32,
-    ) -> Vec<(Address, i128, u32)> {
-        get_withdrawal_queue(&env, cursor, limit)
-    }
-
     pub fn pending_admin(env: Env) -> Option<Address> {
         pending_admin(&env)
     }
@@ -662,8 +739,8 @@ impl CoveredVault {
     }
 
     pub fn accept_admin(env: Env) {
-        let new_admin: Address = match pending_admin(&env) {
-            Some(pending) => pending,
+        let new_admin = match pending_admin(&env) {
+            Some(new_admin) => new_admin,
             None => panic_with_error!(&env, VaultError::NoPendingAdmin),
         };
         new_admin.require_auth();
@@ -682,16 +759,82 @@ impl CoveredVault {
         .publish(&env);
     }
 
+    /// Alias of `propose_admin` kept for clients that use the vault-qualified name.
     pub fn propose_vault_admin(env: Env, new_admin: Address) {
-        Self::propose_admin(env, new_admin)
+        Self::propose_admin(env, new_admin);
     }
 
+    /// Alias of `accept_admin` kept for clients that use the vault-qualified name.
     pub fn accept_vault_admin(env: Env) {
-        Self::accept_admin(env)
+        Self::accept_admin(env);
     }
 
+    /// Alias of `pending_admin` kept for clients that use the vault-qualified name.
     pub fn pending_vault_admin(env: Env) -> Option<Address> {
         pending_admin(&env)
+    }
+
+    /// Configure the fraction of a reporter's tracked stake slashed after a
+    /// confirmed dispute, in basis points (1..=10_000).
+    pub fn set_slash_config(env: Env, slash_bps: u32) {
+        admin(&env).require_auth();
+        if slash_bps == 0 || slash_bps > BPS_DENOMINATOR as u32 {
+            panic_with_error!(&env, VaultError::InvalidSlashConfig);
+        }
+        env.storage().instance().set(&DataKey::SlashBps, &slash_bps);
+        bump_instance(&env);
+        SlashConfigSet { slash_bps }.publish(&env);
+    }
+
+    /// The configured slash fraction in basis points, or `0` when unset.
+    pub fn get_slash_bps(env: Env) -> u32 {
+        slash_bps(&env)
+    }
+
+    /// Slash a reporter's registry-tracked stake after their report's dispute
+    /// has reached the registry's rejection quorum. Only the vault admin may
+    /// call this, and each report id can be slashed once.
+    pub fn slash_reporter(env: Env, reporter: Address, report_id: BytesN<32>) -> i128 {
+        admin(&env).require_auth();
+        let bps = slash_bps(&env);
+        if bps == 0 {
+            panic_with_error!(&env, VaultError::InvalidSlashConfig);
+        }
+        let slashed_key = DataKey::Slashed(report_id.clone());
+        if env.storage().persistent().has(&slashed_key) {
+            panic_with_error!(&env, VaultError::AlreadySlashed);
+        }
+        let cfg = config(&env);
+        let registry_id = CoverageLedgerClient::new(&env, &cfg.ledger).registry();
+        let registry = RegistryClient::new(&env, &registry_id);
+        if !registry.dispute_confirmed(&report_id) {
+            panic_with_error!(&env, VaultError::DisputeNotConfirmed);
+        }
+        let stake = registry.stake_of(&reporter);
+        let amount = stake
+            .checked_mul(bps as i128)
+            .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidSlashAmount))
+            / BPS_DENOMINATOR;
+        if amount <= 0 {
+            panic_with_error!(&env, VaultError::InvalidSlashAmount);
+        }
+        let remaining_stake =
+            registry.slash_stake(&env.current_contract_address(), &reporter, &amount);
+        env.storage().persistent().set(&slashed_key, &true);
+        env.storage().persistent().extend_ttl(
+            &slashed_key,
+            PERSISTENT_THRESHOLD,
+            PERSISTENT_EXTEND_TO,
+        );
+        bump_instance(&env);
+        ReporterSlashed {
+            reporter,
+            report_id,
+            amount,
+            remaining_stake,
+        }
+        .publish(&env);
+        remaining_stake
     }
 }
 

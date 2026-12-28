@@ -424,6 +424,9 @@ pub trait RegistryInterface {
     /// The registry-level cap on how many reporters one asset may hold.
     fn max_reporters(env: Env) -> u32;
     fn record_report_outcome(env: Env, ledger: Address, reporter: Address, accepted: bool);
+    fn stake_of(env: Env, reporter: Address) -> i128;
+    fn slash_stake(env: Env, caller: Address, reporter: Address, amount: i128) -> i128;
+    fn dispute_confirmed(env: Env, report_id: BytesN<32>) -> bool;
 }
 
 /// The SEP-41 transfer surface coverage-ledger uses to move a dispute bond or
@@ -439,13 +442,22 @@ pub trait SacTransferInterface {
 pub trait CoverageLedgerInterface {
     fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage>;
     fn is_covered(env: Env, sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> bool;
-    fn admin(env: Env) -> Address;
-}
-
-/// What a destination covered-vault accepts from the vault it replaces.
-#[contractclient(name = "VaultMigrationClient")]
-pub trait VaultMigrationInterface {
-    fn import_migration(env: Env, from_vault: Address, migration: VaultMigration);
+    fn is_covered_at(
+        env: Env,
+        sac: Address,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+        as_of_ledger: u32,
+    ) -> bool;
+    fn coverage_status(
+        env: Env,
+        sac: Address,
+        min_bps: u32,
+        max_age: u64,
+        min_tier: Tier,
+    ) -> CoverageStatus;
+    fn registry(env: Env) -> Address;
 }
 
 #[cfg(test)]
