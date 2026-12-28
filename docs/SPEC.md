@@ -69,9 +69,6 @@ tier is evaluated.
 | `Role` | `u32` enum | `Auditor = 1`, `Transcriber = 2`, `SupplyPoster = 3` |
 | `Tier` | `u32` enum | `Transcribed = 1`, `IssuerSigned = 2`, `AuditorSigned = 3` (ordered: higher is stronger) |
 | `ReporterInfo` | struct | `role: Role`, `name: String`, `added_at: u64` |
-| `ReporterMetadata` | struct | `name: Option<Symbol>`, `website_uri: Option<String>`, `contact_hash: Option<Bytes>` |
-| `ReporterEntry` | struct | `reporter: Address`, `role: Role`, `name: String` |
-| `ReportPost` | struct | `sac: Address`, `amount: i128`, `as_of: u64`, `doc_hash: BytesN<32>`, `doc_uri: String` |
 | `AssetRecord` | struct | `sac: Address`, `code: String`, `issuer: Address`, `listed_at: u64` |
 | `SupplySnapshot` | struct | `amount: i128`, `ledger: u32`, `timestamp: u64`, `breakdown_hash: BytesN<32>`, `poster: Address` |
 | `ReserveReport` | struct | `amount: i128`, `as_of: u64`, `posted_at: u64`, `tier: Tier`, `reporter: Address`, `doc_hash: BytesN<32>`, `doc_uri: String`, `protocol_version: u32` |
@@ -79,8 +76,10 @@ tier is evaluated.
 | `ReserveEntry` | struct | `sac: Address`, `amount: i128`, `as_of: u64`, `doc_hash: BytesN<32>`, `doc_uri: String` |
 | `PendingUpgrade` | struct | `wasm_hash: BytesN<32>`, `executable_at_ledger: u32` |
 | `CoverageSnapshot` | struct | `sac: Address`, `min_tier: Tier`, `coverage: Coverage`, `ledger: u32`, `timestamp: u64` |
+| `CoverageCorrelation` | struct | `asset_a: Address`, `asset_b: Address`, `bps_a: u32`, `bps_b: u32`, `delta_bps: u32`, `same_issuer: bool`, `shared_reporter: bool` |
 | `VaultBalance` | struct | `holder: Address`, `amount: i128` |
-| `VaultMigration` | struct | `from: Address`, `ledger: Address`, `asset: Address`, `min_bps: u32`, `max_age: u64`, `min_tier: Tier`, `balances: Vec<VaultBalance>` |
+| `LockedBalance` | struct | `holder: Address`, `amount: i128`, `unlock_at: u64` |
+| `VaultMigration` | struct | `from: Address`, `ledger: Address`, `asset: Address`, `min_bps: u32`, `max_age: u64`, `min_tier: Tier`, `balances: Vec<VaultBalance>`, `locked: Vec<LockedBalance>` |
 
 Amounts are in the asset's smallest unit (Stellar classic assets: 7 decimals,
 so `1_0000000` is one unit). No floats anywhere. Coverage is basis points:
@@ -188,8 +187,10 @@ All three contracts use the same TTL policy, defined in `plimsoll-types`:
 
 | Entry | Extended by |
 | --- | --- |
-| `Config` (instance) | `__constructor`, `deposit`, `withdraw`, `migrate`, `import_migration` |
+| `Config` (instance) | `__constructor`, `deposit`, `withdraw`, `set_min_deposit`, `migrate`, `import_migration` |
+| `MinDeposit` (instance) | `set_min_deposit`, `min_deposit` |
 | `Balance(Address)` (persistent) | `deposit` (write), `withdraw` (write), `migrate`, `import_migration`, `balance` (read) |
+| `Locked(Address)` (persistent) | `deposit_locked` (write), `withdraw` (write), `migrate`, `import_migration`, `locked_balance` / `liquid_balance` / `total_balance` (read) |
 | `MigratedTo` (instance) | `migrate` |
 | `MigratedFrom` (instance) | `import_migration` |
 
@@ -239,15 +240,9 @@ Decides who may speak. Holds no money.
 | Key | Storage | Value |
 | --- | --- | --- |
 | `Admin` | instance | `Address` |
-| `StakeAsset` | instance | `Address` (native XLM SAC) |
-| `MinStakeStroops` | instance | `i128` |
-| `MaxReporters` | instance | `u32` (default `20`) |
-| `DisputeQuorum` | instance | `u32` (absent means `1`) |
-| `ProbationPeriod` | instance | `u64` seconds (absent means `0`: probation disabled) |
-| `MaxReporters` | instance | `u32` (default `20`) |
-| `PendingUpgrade` | instance | `PendingUpgrade` |
 | `Reporter(Address)` | persistent, TTL extended on write and read | `ReporterInfo` |
 | `Revoked(Address)` | persistent, TTL extended on write and read | `u32`: the ledger sequence when the address was revoked |
+| `ApiKeyHash(Address)` | persistent, TTL extended on write and read | `BytesN<32>`: SHA-256 of an optional API key for automated posting |
 | `PendingUpgrade` | instance | `PendingUpgrade` |
 
 **Functions**
@@ -260,40 +255,10 @@ Decides who may speak. Holds no money.
 | `revoke(reporter: Address)` | admin | `()` | `ReporterNotFound` | `reporter_revoked {reporter}` |
 | `role_of(reporter: Address)` | — | `Option<Role>` | — | — |
 | `get_reporter(reporter: Address)` | — | `Option<ReporterInfo>` | — | — |
-| `reporter_count()` | — | `u32` | — | — |
-| `reporters(start: u32, limit: u32)` | — | `Vec<Address>` | — | — |
-| `max_reporters()` | — | `u32` | — | — |
-| `set_max_reporters(max: u32)` | admin | `()` | `InvalidMaxReporters` (zero) | `max_reporters_set {max}` |
-| `set_probation_period(period_secs: u64)` | admin | `()` | — | `probation_period_set period_secs` |
-| `probation_period()` | — | `u64` | — | — |
-| `is_on_probation(reporter: Address)` | — | `bool` | — | — |
-| `set_reporter_name(reporter: Address, name: Symbol)` | reporter | `()` | `ReporterNotFound` | — |
-| `get_reporter_name(reporter: Address)` | — | `Option<Symbol>` | — | — |
-| `set_dispute_quorum(quorum: u32)` | admin | `()` | `InvalidQuorum` (`quorum == 0`) | `dispute_quorum_set quorum` |
-| `dispute_quorum()` | — | `u32` | — | — |
-| `dispute_report(watcher: Address, report_id: BytesN<32>)` | watcher | `DisputeStatus` | `DuplicateDispute`, `DisputeAlreadyRejected`, `HoldingPeriodElapsed` | `report_disputed {report_id} watcher, dispute_count`, plus `report_rejected {report_id} dispute_count` when quorum is met |
-| `get_dispute(report_id: BytesN<32>)` | — | `Option<DisputeRecord>` | — | — |
-| `max_reporters()` | — | `u32` | — | — |
-| `set_max_reporters(max: u32)` | admin | `()` | `InvalidMaxReporters` (zero) | `max_reporters_set {max}` |
-| `set_reporter_name(reporter: Address, name: Symbol)` | reporter | `()` | `ReporterNotFound` | — |
-| `get_reporter_name(reporter: Address)` | — | `Option<Symbol>` | — | — |
-| `reporter_count()` | — | `u32` (reporters with a live registration) | — | — |
-| `batch_deregister(addresses: Vec<Address>)` | admin | `()` | — | one `reporter_revoked {reporter}` per address that was registered |
-| `update_reporter_uri(reporter: Address, new_uri: String)` | reporter | `()` | `ReporterNotFound`, `InvalidUri` | `reporter_metadata_updated {reporter}` |
-| `update_reporter_tags(reporter: Address, tags: Vec<Symbol>)` | reporter | `()` | `ReporterNotFound`, `TooManyTags` (over `MAX_TAGS`) | `reporter_tags_updated {reporter} tags` |
-| `get_reporter_tags(reporter: Address)` | — | `Vec<Symbol>` (empty when none) | — | — |
-| `get_reporters_by_category(tag: Symbol)` | — | `Vec<Address>` | — | — |
-| `assign_role(assignee: Address, tier: RegistryRole)` | admin | `()` | — | `role_assigned {assignee} tier` |
-| `revoke_role(assignee: Address)` | admin | `()` | — | `role_revoked {assignee}` |
-| `access_tier(address: Address)` | — | `Option<RegistryRole>` (explicit tier first, else `Reporter` for a registered reporter, else `None`) | — | — |
-| `set_ledger(ledger: Address)` | admin | `()` | — | `ledger_set {ledger}` |
-| `ledger()` | — | `Option<Address>` | — | — |
-| `record_report_outcome(ledger: Address, reporter: Address, accepted: bool)` | the trusted ledger contract | `()` | `NotLedger`, `ReporterNotFound` | `reporter_score_changed {reporter} score` |
-| `get_reporter_score(reporter: Address)` | — | `i32` (the stored score less one point per whole decay window of silence; `0` when no outcome was ever recorded) | — | — |
-| `stored_reporter_score(reporter: Address)` | — | `i32` (the score before decay) | — | — |
-| `last_report_ledger(reporter: Address)` | — | `Option<u32>` (ledger of the last accepted report) | — | — |
-| `set_score_decay_ledgers(decay_ledgers: u32)` | admin | `()` | — | `score_decay_updated decay_ledgers` |
-| `score_decay_ledgers()` | — | `u32` (`0` when decay is off) | — | — |
+| `set_reporter_api_key(reporter: Address, api_key_hash: BytesN<32>)` | admin | `()` | `ReporterNotFound`, `InvalidApiKeyHash` | `reporter_api_key_set {reporter} api_key_hash` |
+| `clear_reporter_api_key(reporter: Address)` | admin | `()` | `ReporterNotFound` | `reporter_api_key_cleared {reporter}` |
+| `reporter_api_key_hash(reporter: Address)` | — | `Option<BytesN<32>>` | — | — |
+| `verify_reporter_api_key(reporter: Address, api_key: Bytes)` | — | `bool` | — | — |
 | `transfer_admin(new_admin: Address)` | admin and new_admin | `()` | — | `admin_transferred {new_admin}` |
 | `propose_upgrade(wasm_hash: BytesN<32>)` | admin | `()` | — | `upgrade_proposed {wasm_hash} executable_at_ledger` |
 | `execute_upgrade()` | admin | `()` | `UpgradeNotProposed`, `UpgradeDelayNotElapsed` | `upgrade_executed {wasm_hash}` |
@@ -302,223 +267,19 @@ Decides who may speak. Holds no money.
 
 Rules:
 
-- `set_reporter` appends the reporter to `ReporterIndex` if it is not already
-  there. Changing an existing reporter's role or name leaves its position
-  unchanged.
-- `revoke` removes the reporter from `ReporterIndex`; the reporters after it
-  move up one place, so the order stays first-indexed order.
-- `reporter_count()` counts the addresses in `ReporterIndex` whose
-  `Reporter(Address)` entry is still present.
-- `reporters(start, limit)` returns up to `min(limit, 100)` addresses from
-  `ReporterIndex` starting at position `start`, and an empty list when `start`
-  is past the end.
-- Soroban cannot enumerate storage keys, so a deployment upgraded from a
-  version without `ReporterIndex` starts with an empty index. Reporters
-  registered before the upgrade join it when the admin calls `set_reporter`
-  for them again with their current role and name.
-- `version()` returns the contract's `VERSION` constant, raised on every
-  behavioural change. The wasm also carries `description` and `repository`
-  entries in its contract metadata.
+- An API key hash is optional and belongs to a registered reporter. Setting one
+  requires the reporter to exist and the hash to be non-zero. Setting a new
+  hash replaces the old one. Clearing removes it; clearing an absent hash is a
+  no-op. Removing a reporter with `revoke` leaves the hash entry behind until
+  the address is registered again, and the next `set_reporter_api_key`
+  replaces it.
+- `verify_reporter_api_key(reporter, api_key)` computes SHA-256 over the
+  supplied `api_key` bytes and compares it with the stored hash. It returns
+  `false` when the reporter has no hash, so callers cannot tell a missing key
+  apart from a wrong one. The key bytes never appear on chain; only the hash
+  is stored.
 
-Errors (`RegistryError`): `ReporterNotFound = 1`, `InvalidName = 2`,
-`UpgradeNotProposed = 3`, `UpgradeDelayNotElapsed = 4`, `InvalidMetadata = 5`,
-`InvalidStakeAmount = 6`, `InsufficientStake = 7`, `InvalidMaxReporters = 8`,
-`EmptyBatch = 9`, `InvalidConfirmWindow = 10`,
-`PendingRegistrationNotFound = 11`, `RegistrationExpired = 12`,
-`InvalidQuorum = 13`, `DuplicateDispute = 14`, `DisputeAlreadyRejected = 15`,
-`HoldingPeriodElapsed = 16`, `TooManyTags = 17`, `UntrustedLedger = 18`.
-
-Rules:
-
-- `set_stake_requirement` configures the native XLM Stellar Asset Contract and
-  a non-negative minimum balance in stroops. The admin supplies the network's
-  native XLM SAC address.
-- `register_reporter` checks that the proposed reporter's current XLM balance
-  meets `MinStakeStroops`.
-- `has_minimum_stake` compares the reporter's current XLM balance with the
-  configured minimum. `coverage-ledger.post_supply` checks it on every post,
-  so a reporter that later falls below the requirement cannot submit a
-  snapshot. This is a balance requirement, not a transfer or custody of XLM.
-
-The display name is stored separately from `ReporterInfo` so existing reporter
-records remain decodable. Soroban `Symbol` values are limited to 32 characters.
-
-Errors (`RegistryError`): `ReporterNotFound = 1`, `InvalidName = 2`,
-`UpgradeNotProposed = 3`, `UpgradeDelayNotElapsed = 4`,
-`InsufficientStake = 5`, `InvalidStakeAmount = 6`, `InvalidMetadata = 7`,
-`InvalidMaxReporters = 8`, `EmptyBatch = 9`, `InvalidQuorum = 10`,
-`DuplicateDispute = 11`, `DisputeAlreadyRejected = 12`,
-`HoldingPeriodElapsed = 13`, `InvalidConfirmWindow = 14`,
-`PendingRegistrationNotFound = 15`, `RegistrationExpired = 16`,
-`TooManyTags = 17`, `UntrustedLedger = 18`,
-`TransferToAlreadyRegisteredReporter = 19`, `SelfTransfer = 20`.
-
-A reporter who rotates keys moves their registration with
-`transfer_identity(from, to)`. Both addresses must authorise it: `from`
-because the registration and its stake are theirs to move, and `to` because
-the stake, and the slashing exposure that comes with it, must not be forced
-onto an unwilling address. Everything keyed to the reporter moves across —
-role, name, `added_at`, stake, score, expiry, display name, metadata hash,
-contact URI, access role and category tags, with the category reverse index
-re-pointed — so no standing is lost. The source address is left unregistered
-and any half-finished registration on it is dropped. `from == to` is rejected
-with `SelfTransfer`, and a `to` that is already registered with
-`TransferToAlreadyRegisteredReporter`.
-
-Two-factor reporter activation splits onboarding into `register_reporter`
-(admin creates a `PendingReporter` entry expiring at `current_ledger +
-confirm_window_ledgers`) and `confirm_registration` (the reporter themselves
-accepts before expiry, moving the entry to `Reporter(Address)`). While pending,
-`role_of` and `get_reporter` return `None`, so pending entries cannot be used
-for `post_reserve` or `post_supply`. Expired pending entries are cleaned up by
-`cleanup_expired_registration`, which removes the entry and emits
-`reporter_registration_expired`.
-Errors (`RegistryError`): `ReporterNotFound = 1`, `InvalidName = 2`, `UpgradeNotProposed = 3`,
-`UpgradeDelayNotElapsed = 4`, `InsufficientStake = 5`,
-`InvalidStakeAmount = 6`, `InvalidMetadata = 7`, `InvalidMaxReporters = 8`,
-`EmptyBatch = 9`, `InvalidQuorum = 10`, `DuplicateDispute = 11`,
-`DisputeAlreadyRejected = 12`, `HoldingPeriodElapsed = 13`,
-`InvalidConfirmWindow = 14`, `PendingRegistrationNotFound = 15`,
-`RegistrationExpired = 16`, `TooManyTags = 17`, `UntrustedLedger = 18`,
-`TransferToAlreadyRegisteredReporter = 19`, `SelfTransfer = 20`,
-`AlreadyEndorsed = 21`, `EndorsementNotFound = 22`,
-`TooManyEndorsements = 23`, `InsufficientEndorsements = 24`,
-`SelfEndorsement = 25`, `InvalidInactivityPolicy = 26`,
-`NotWhitelisted = 27`, `ReporterBanned = 28`.
-
-A banned reporter is blocked from every registration path for good: there is
-no `unban`. `ban_reporter` records `Banned(Address)` and, when the address is
-registered, removes the registration exactly as `revoke` does (entry, metadata,
-display name and stake, with the same events). `set_reporter` refuses a banned
-address with `ReporterBanned` after the name check. Banning an address that was
-never registered is allowed and idempotent, so an admin can block a known bad
-actor before it tries to join. `is_banned` is a public view; a ban entry
-follows the persistent TTL policy, so it is restored rather than forgotten if
-archived.
-
-Reporter metadata is optional and lives under its own `Metadata(Address)` key,
-not in `ReporterInfo`. A reporter registered before metadata existed therefore
-keeps its stored entry, and `get_reporter` keeps its old shape. `revoke`
-removes both entries (and clears any tracked `Stake(Address)` entry, emitting
-`stake_changed` to `0` when the previous stake was positive). `update_reporter_metadata` replaces the whole metadata
-record: a `None` field clears that field, and the reporter must be registered.
-`set_reporter` does not touch metadata or stake.
-
-A reporter may pin a longer metadata document on IPFS and commit to it with
-`set_reporter_metadata_hash`; `None` clears the commitment, and `revoke`
-removes it. `verify_reporter_metadata` returns whether
-`sha256(metadata)` equals the commitment, and `false` when there is none.
-Contracts cannot fetch from IPFS, so the caller fetches the document and passes
-its exact bytes; a document too large for a transaction can be checked
-off-chain against `get_reporter_metadata_hash`. A match proves the bytes are
-what the reporter committed to, not that the claims are true or that the
-document is still pinned.
-
-The commitment is the digest of the document, not a CID. The two correspond
-only for a document stored as a single raw block (CIDv1, `raw` codec,
-sha2-256), where the CID's multihash digest is this hash. A CIDv0 (`Qm...`), or
-a document split into chunks, hashes a DAG node instead and will not match.
-
-A reporter's on-chain display name is optional and lives under its own
-`ReporterDisplayName(Address)` key, so entries stored before it existed are
-unaffected and `get_reporter` keeps its shape. Only the registered reporter
-can set it, with `set_reporter_name`; calling it again replaces the name.
-The 32-character maximum is enforced by the `Symbol` type itself (a longer
-symbol cannot be constructed or passed in). `get_reporter_name` returns
-`None` until a name is set, and `revoke` removes the name with the other
-entries. `set_reporter` does not touch it.
-
-The `ReporterIndex` is what makes `reporter_count` possible without an
-enumeration primitive: `set_reporter` appends an address the first time it is
-registered (a later role or name change is not a second reporter), and
-`revoke` removes it. The index entry is deleted with the last reporter, so an
-empty registry leaves no index behind. `reporter_count` counts the indexed
-addresses whose `Reporter(Address)` entry is still present, so the answer
-follows the registrations rather than the index. TTL expiry does not remove a
-reporter: an archived persistent entry is restored when a transaction touches
-it (see [storage.md](storage.md)), so `revoke` is the only way a registration
-stops counting.
-
-Tracked stake lives under `Stake(Address)` and defaults to `0` when absent.
-`top_up_stake` and `reduce_stake` require positive `amount` (`> 0`), and
-`reduce_stake` removes the key when the balance reaches `0`. Both emit
-`stake_changed {reporter} old_stake, new_stake` after the state change.
-
-### Deposit receipts (issue #356)
-
-A reporter holds one deposit receipt per unit of tracked stake, so a reader can
-check a stake, and the total across all reporters, from the registry alone.
-
-- **Mint and burn.** Receipts have no entry point of their own. Every stake
-  change settles the reporter's receipts to the new stake: `top_up_stake`
-  mints, `reduce_stake` burns, and `revoke` and `batch_deregister` burn all of
-  them. The receipt event follows `stake_changed` in the same transaction.
-- **No double mint or burn.** The amount is the difference between the new
-  stake and the receipts already held, not the caller's `amount`, so the same
-  stake cannot be receipted twice, and a reporter listed twice in one
-  `batch_deregister` is burned once.
-- **Totals.** `receipt_supply()` is always the sum of every
-  `receipt_balance`. A top-up that would push it past `i128` fails with
-  `InvalidStakeAmount`.
-- **Not transferable, not redeemable.** The registry holds no money and tracked
-  stake is a figure the admin records. A receipt proves that record; it is not
-  a SEP-41 token and gives no claim on funds. There is no transfer or approve.
-- **Stake from before receipts.** A registry upgraded with stake already
-  recorded reads `receipt_balance = 0` for it. The reporter's next stake change
-  mints the full new stake, even when that change is a reduction; a revoke
-  emits no `receipt_burned`, because nothing was minted.
-
-Rules:
-
-- **Batch registration.** `batch_register` is `set_reporter` for a list: the
-  same name rule per entry, the same upsert (an existing reporter keeps its
-  `added_at` and changes role and name), and one `reporter_set` event per
-  entry. Every entry is validated before the first is written, and a failed
-  call reverts the transaction, so the batch is all or nothing. An empty list
-  is refused with `EmptyBatch` rather than silently doing nothing. Duplicate
-  addresses in one batch apply in order; the last entry wins. Metadata and
-  stake are untouched, exactly as with `set_reporter`.
-- **Probation for new reporters.** `set_probation_period(period_secs)` sets how
-  many seconds a newly registered reporter is on probation; `0` (the default)
-  disables it. `is_on_probation(reporter)` returns `true` while
-  `current timestamp < added_at + period_secs`. Probation limits posting
-  rights: a probationary auditor or transcriber cannot post or amend reserve
-  reports (`coverage-ledger` returns `ReporterOnProbation`), while supply
-  posters keep posting supply snapshots and issuer-signed reports are exempt.
-  Changing an existing reporter's role or name keeps `added_at`; revoking and
-  re-adding starts a fresh probation.
-- **The per-asset reporter cap.** `max_reporters()` is the registry-level cap
-  on how many reporters one asset may hold, default
-  `DEFAULT_MAX_REPORTERS_PER_ASSET = 20`, set with `set_max_reporters` and read
-  by the coverage ledger when a reporter posts for an asset for the first
-  time. The registry does not know which assets a reporter will speak for, so
-  it stores the setting and does not enforce it: `set_reporter` and
-  `batch_register` cannot bypass it, because the ledger applies it at post
-  time. See [the coverage-ledger rules](#rules-1).
-
-Rules:
-
-- **Whitelist mode.** While whitelist mode is on, `set_reporter` rejects a
-  new reporter whose address is not whitelisted with `NotWhitelisted`.
-  Changing the role or name of an already registered reporter still works, so
-  turning the mode on does not freeze existing reporters. Whitelist entries
-  are kept apart from registrations: approving an address does not register
-  it, and unwhitelisting an address does not revoke it; it only blocks that
-  address from being registered again.
-- **Delegated stake.** `delegate_stake` lets any address lock tracked stake
-  on a registered reporter's behalf. The delegator authorises the call and
-  the amount is added both to `Stake(reporter)` and to
-  `Delegation(reporter, delegator)`. `withdraw_delegated_stake` returns only
-  what that delegator locked for that reporter, and fails with
-  `InsufficientStake` when the amount exceeds it. Both functions require a
-  positive `amount` and fail with `InvalidStakeAmount` if the addition would
-  overflow `i128`. `revoke` leaves stake and delegation entries in place, so
-  a delegator can withdraw even after the reporter is revoked. Stake is
-  tracked accounting; the registry holds no money.
-
-Errors (`RegistryError`): `ReporterNotFound = 1`, `InvalidName = 2`,
-`UpgradeNotProposed = 3`, `UpgradeDelayNotElapsed = 4`, `NotWhitelisted = 5`,
-`InvalidStakeAmount = 6`, `InsufficientStake = 7`.
+Errors (`RegistryError`): `ReporterNotFound = 1`, `InvalidName = 2`, `UpgradeNotProposed = 3`, `UpgradeDelayNotElapsed = 4`, `InvalidMetadata = 5`, `InvalidStakeAmount = 6`, `InsufficientStake = 7`, `TooManyTags = 8`, `UntrustedLedger = 9` (5–9 are retained for wire compatibility and no longer raised), `CooldownActive = 10`, `InvalidApiKeyHash = 11`.
 Causes and remedies: [ERRORS.md](ERRORS.md#registryerror).
 
 ## coverage-ledger
@@ -537,11 +298,7 @@ Records what was said, and answers coverage questions.
 | `ReportBy(Address, Tier, Address)` | persistent | `ReserveReport`: the latest from one reporter at one tier for one asset |
 | `Reporters(Address, Tier)` | persistent | `Vec<Address>`: the reporters with a `ReportBy` entry at that tier, in the order they first posted; at most `MAX_REPORTERS_PER_TIER = 4` |
 | `Report(Address, Tier)` | persistent | `ReserveReport`: the v0.1 layout (one per tier). Read until migrated, never written; see [Upgrading a v0.1 deployment](#upgrading-a-v01-deployment) |
-| `IssuerDelegate(Address)` | persistent | `Address`: the account the asset's issuer appointed to post `IssuerSigned` reports for it; absent when none is set |
-| `RecentReports` | persistent | `Vec<RecentReport>`: the most recently posted reports across all assets, newest first, capped at 50 |
-| `Dispute(Address, u64)` | persistent | `DisputeRecord`: an active dispute keyed by `(sac, as_of)` |
-| `DisputeHold` | instance | `u32`: number of ledgers a disputed report is frozen for (default: `DAY_IN_LEDGERS`) |
-| `AssetDisputes(Address)` | persistent | `Vec<u64>`: active dispute `as_of` values for the asset, removed on delist |
+| `Snapshot(Address)` | persistent | `CoverageSnapshot`: the latest frozen coverage view for the asset |
 
 Every reporter keeps their own figure. Two auditors' reports coexist, and a
 transcriber who posts a later `as_of` adds a fresher figure without erasing
@@ -581,22 +338,8 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | --- | --- | --- | --- | --- |
 | `__constructor(admin: Address, registry: Address)` | — | — | — | — |
 | `list_asset(sac: Address)` | none (permissionless) | `AssetRecord` | `NotAStellarAsset`, `AlreadyListed` | `asset_listed {sac} code, issuer` |
-| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `InvalidHash`, `FutureLedger`, `StaleLedger`, `LedgerTooOld` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
-| `batch_delist(assets: Vec<Address>)` | admin | `()` | — | `asset_delisted {sac}` for each listed asset removed |
-| `batch_post_report(reporter: Address, reports: Vec<ReportPost>)` | reporter | `Vec<Tier>` | `EmptyBatch`, plus every `post_reserve` error per entry | `reserve_posted` per entry |
-| `amend_report(reporter: Address, sac: Address, amount: i128, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `AssetNotListed`, `NotReporter`, `ReporterOnProbation`, `InvalidAmount`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `NoReportToAmend`, `AmendmentWindowExpired` | `reserve_amended {sac, tier} amount, previous_amount, as_of, reporter, doc_hash, doc_uri` |
-| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger`, `LedgerTooOld` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters`, `TooManyReportersPerAsset` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
+| `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `NotSupplyPoster`, `AssetNotListed`, `InvalidAmount`, `FutureLedger`, `StaleLedger` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
 | `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
-| `set_issuer_delegate(sac: Address, delegate: Option<Address>)` | asset's issuer | `()` | `AssetNotListed` | `issuer_delegate_set {sac} delegate` when `Some`, `issuer_delegate_cleared {sac}` when `None` |
-| `get_issuer_delegate(sac: Address)` | — | `Option<Address>` | — | — |
-| `can_post_report(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
-| `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `ReporterOnProbation`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
-| `post_reserve` | reporter | `Tier` | also `TooManyReportersPerAsset` |
-| `amend_report(reporter: Address, sac: Address, amount: i128, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `ReporterOnProbation`, `InvalidAmount`, `StaleReport`, `InvalidUri`, `UriTooShort`, `ImplausibleAmount`, `NoReportToAmend`, `AmendmentWindowExpired` | `reserve_amended {sac, tier} ...` |
-| `retract_reserve(reporter: Address, sac: Address)` | reporter | `()` | `AssetNotListed`, `NotReporter`, `NoReportToRetract` | `reserve_retracted {sac, tier} reporter, as_of` |
-| `can_post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | — | `Result<(), LedgerError>` | `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` | — |
-| `post_reserves(reporter: Address, entries: Vec<ReserveEntry>)` | reporter | `Vec<Tier>` (one per entry, in order) | `EmptyBatch`, plus every error `post_reserve` can raise for any entry | one `reserve_posted {sac, tier} ...` per entry |
 | `get_asset(sac)` | — | `Option<AssetRecord>` | — | — |
 | `get_supply(sac)` | — | `Option<SupplySnapshot>` | — | — |
 | `get_report(sac, tier: Tier)` | — | `Option<ReserveReport>` (the freshest report at that tier that counts) | — | — |
@@ -605,6 +348,7 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `is_covered(sac, min_bps: u32, max_age: u64, min_tier: Tier)` | — | `bool` | — | — |
 | `snapshot_coverage(sac, min_tier: Tier)` | none (permissionless) | `CoverageSnapshot` | `AssetNotListed`, `NoCoverage` | `coverage_snapshotted {sac} min_tier, coverage, ledger, timestamp` |
 | `get_snapshot(sac)` | — | `Option<CoverageSnapshot>` | — | — |
+| `coverage_correlation(asset_a, asset_b, min_tier: Tier)` | — | `Option<CoverageCorrelation>` | — | — |
 | `registry()` / `admin()` | — | `Address` | — | — |
 | `transfer_admin(new_admin)` | admin and new_admin | `()` | — | `admin_transferred` |
 | `propose_upgrade(wasm_hash: BytesN<32>)` | admin | `()` | — | `upgrade_proposed {wasm_hash} executable_at_ledger` |
@@ -693,33 +437,22 @@ Rules:
   event; the event series is the history. Only a listed asset with a current
   coverage view can be snapshotted; a missing supply snapshot or report fails
   with `NoCoverage`.
+- `coverage_correlation(asset_a, asset_b, min_tier)` is a read-only view over
+  two assets. It returns `None` when either asset has no coverage at `min_tier`.
+  Otherwise it returns both coverage values in `bps_a` / `bps_b`, their
+  absolute difference in `delta_bps`, whether both assets share the same
+  issuer, and whether the report that currently wins for each asset was signed
+  by the same reporting address (the issuer account counts as a reporter).
 
 Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `AssetNotListed = 3`, `NotSupplyPoster = 4`, `NotReporter = 5`,
 `InvalidAmount = 6`, `FutureLedger = 7`, `StaleLedger = 8`,
 `FutureTimestamp = 9`, `StaleReport = 10`, `InvalidUri = 11`,
 `ImplausibleAmount = 12`, `TooManyReporters = 13`,
-`UpgradeNotProposed = 14`, `UpgradeDelayNotElapsed = 15`, `NotAWatcher = 16`,
-`AlreadyDisputed = 17`, `DisputeNotFound = 18`, `SelfAlias = 19`,
-`Paused = 20`, `InsufficientStake = 21`, `LedgerTooOld = 22`,
-`NoReportToRetract = 23`, `TooManyReportersPerAsset = 24`,
-`UriTooShort = 25`, `InvalidHash = 26`, `AliasCycle = 27`,
-`AliasMaxDepthExceeded = 28`, `NoPreviousReport = 29`,
-`InvalidFeedKey = 30`, `RateLimited = 31`, `EmptyBatch = 32`.
-
-`ImplausibleAmount = 12`, `TooManyReporters = 13`, `UpgradeNotProposed = 14`,
-`UpgradeDelayNotElapsed = 15`, `SelfAlias = 16`, `Paused = 17`,
-`LedgerTooOld = 18`, `NoReportToRetract = 19`,
-`TooManyReportersPerAsset = 20`.
-
-The error enum as shipped in this revision also carries `InsufficientStake = 16`,
-`SelfAlias = 17`, `Paused = 18`, `LedgerTooOld = 19`,
-`NoReportToRetract = 20`, `TooManyReportersPerAsset = 21`,
-`UriTooShort = 22`, `NotAWatcher = 23`, `AlreadyDisputed = 24`,
-`DisputeNotFound = 25`, `NoReportToAmend = 26`,
-`AmendmentWindowExpired = 27`, `EmptyBatch = 28`,
-`ReporterOnProbation = 29`; codes are append-only.
-`LedgerTooOld = 18`, `NoReportToRetract = 19`, `UriTooShort = 20`.
+`UpgradeNotProposed = 14`, `UpgradeDelayNotElapsed = 15`,
+`SelfAlias = 16`, `Paused = 17`, `LedgerTooOld = 18`,
+`NoReportToRetract = 19` (16–19 are retained for wire compatibility and no
+longer raised), `NoCoverage = 20`.
 Causes, remedies and the order they are checked in: [ERRORS.md](ERRORS.md#ledgererror).
 
 ### Upgrading a v0.1 deployment
@@ -916,13 +649,45 @@ covered. Withdrawals are never blocked.
 | Function | Auth | Returns | Errors | Event |
 | --- | --- | --- | --- | --- |
 | `__constructor(ledger: Address, asset: Address, min_bps: u32, max_age: u64, min_tier: Tier)` | — | — | — | — |
-| `deposit(from: Address, amount: i128)` | from | `i128` new balance | `InvalidAmount`, `NotCovered` | `deposited {from} amount` |
-| `withdraw(to: Address, amount: i128)` | to | `i128` new balance | `InvalidAmount`, `InsufficientBalance` | `withdrawn {to} amount` |
-| `balance(of: Address)` | — | `i128` | — | — |
+| `deposit(from: Address, amount: i128)` | from | `i128` new balance | `InvalidAmount`, `BelowMinimumDeposit`, `NotCovered` | `deposited {from} amount` |
+| `deposit_locked(from: Address, amount: i128, unlock_at: u64)` | from | `i128` total balance | `InvalidAmount`, `BelowMinimumDeposit`, `InvalidMaturity`, `NotCovered` | `reserve_locked {from} amount, unlock_at` |
+| `withdraw(to: Address, amount: i128)` | to | `i128` new balance | `InvalidAmount`, `InsufficientBalance` | `reserve_matured {to} amount`, `withdrawn {to} amount` |
+| `balance(of: Address)` | — | `i128` liquid balance | — | — |
+| `liquid_balance(of: Address)` | — | `i128` | — | — |
+| `locked_balance(of: Address)` | — | `i128` | — | — |
+| `total_balance(of: Address)` | — | `i128` | — | — |
 | `config()` | — | `VaultConfig` | — | — |
 | `can_deposit()` | — | `bool` | — | — |
+| `set_min_deposit(min_deposit: i128)` | ledger admin | `()` | `InvalidAmount` | `min_deposit_updated` old_min_deposit, new_min_deposit |
+| `min_deposit()` | — | `i128` | — | — |
 | `migrate(new_vault: Address, holders: Vec<Address>)` | ledger admin | `()` | `Migrated`, `InvalidMigration` | `vault_migrated {new_vault} total, accounts` |
 | `import_migration(from_vault: Address, migration: VaultMigration)` | ledger admin and from_vault | `()` | `Migrated`, `InvalidMigration` | `migration_imported {from_vault} total, accounts` |
+
+`set_min_deposit(min_deposit)` is authorised by the admin of the coverage
+ledger in the vault's config, the same authority `migrate` uses. It stores a
+vault-wide minimum deposit amount, defaulting to zero when never set, and
+rejects a negative value with `InvalidAmount`. `deposit` rejects a positive
+amount below the stored minimum with `BelowMinimumDeposit` before it checks
+coverage. `min_deposit()` returns the current value.
+
+**Reserve maturity**
+
+A vault balance has a liquid part, withdrawable at once, and a locked part
+made of one or more `LockedBalance` lots, each with an `unlock_at` timestamp.
+`deposit` adds to the liquid part. `deposit_locked(from, amount, unlock_at)`
+runs the same auth, migration, amount, minimum-deposit and coverage checks as
+`deposit`, then transfers the tokens and records a new locked lot. It rejects
+`unlock_at <= current timestamp` with `InvalidMaturity`, and returns the
+holder's total balance (liquid plus locked).
+
+When a lot's `unlock_at` is reached the lot is liquid. `locked_balance` sums
+only lots whose `unlock_at` is still in the future; `liquid_balance` (and the
+compatibility view `balance`) sums the stored liquid balance plus matured
+lots; `total_balance` is liquid plus locked. Locked funds cannot be withdrawn
+before `unlock_at`: `withdraw` counts only liquid funds, so a larger request
+fails with `InsufficientBalance`. On a successful `withdraw`, any matured lots
+are moved into the liquid balance, `reserve_matured` is emitted for the total
+moved, and then the withdrawal proceeds.
 
 `can_deposit()` makes the same `is_covered(asset, min_bps, max_age,
 min_tier)` call `deposit` makes, with the stored config, and returns its
@@ -944,127 +709,21 @@ deployed vault:
   address whose balance is to move. The old vault sums their stored balances
   and fails with `InvalidMigration` unless that sum equals the vault's token
   balance, so a missing or duplicated holder cannot silently lose funds.
-- `migrate` records `MigratedTo(new_vault)`, clears the listed balances,
-  transfers the summed tokens to `new_vault`, and calls
-  `new_vault.import_migration(old_vault, migration)` with the config and the
-  non-zero balances. The new vault checks the config matches its own, records
-  `MigratedFrom(old_vault)`, and writes the balances.
+- `migrate` records `MigratedTo(new_vault)`, clears the listed balances and
+  locked lots, transfers the summed tokens to `new_vault`, and calls
+  `new_vault.import_migration(old_vault, migration)` with the config, the
+  non-zero liquid balances and the locked lots. The new vault checks the
+  config matches its own, records `MigratedFrom(old_vault)`, and writes the
+  liquid balances and locked lots.
 - After migration the old vault refuses `deposit` and `withdraw` with
   `Migrated` (a second `migrate` also fails with `Migrated`). `balance` on the
   old vault reads zero for the migrated holders. A new vault can import only
   once. Users continue on the new vault address.
 
-`set_withdrawal_tiers(small_delay, large_delay)` stores a fast delay for
-withdrawals at or below `large_withdrawal_threshold` and a slow delay for
-withdrawals above it. `small_delay` must not exceed `large_delay`, and neither
-may overflow the current timestamp; otherwise `InvalidDelay` is raised. Calling
-`set_withdrawal_delay` clears the tier overrides, and `withdrawal_delays()`
-returns the effective `(small_delay, large_delay)` pair.
-
 Errors (`VaultError`): `InvalidAmount = 1`, `NotCovered = 2`,
-`InsufficientBalance = 3`, `InvalidThreshold = 4`, `NoPendingWithdrawal = 5`,
-`WithdrawalDelayNotElapsed = 6`, `NoPendingAdmin = 7`, `InvalidDelay = 8`,
-`Unauthorized = 9`, `InvalidSlashConfig = 10`, `DisputeNotConfirmed = 11`,
-`InvalidSlashAmount = 12`, `AlreadySlashed = 13`. Causes and remedies, and the
-asset-contract errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
-
-### Emergency withdrawal override (issue #248)
-
-A vault admin needs a way to move a depositor's funds out in an incident --
-a compromised depositor key, a frozen asset, a wind-down -- without the
-normal coverage gate and withdrawal approver standing in the way. Giving the
-admin that power outright would make them a custodian, so it is time-locked
-instead.
-
-`propose_emergency_withdrawal` records one pending withdrawal and returns the
-timestamp at which it may run: always `EMERGENCY_WITHDRAWAL_DELAY_SECS`
-(48 hours) ahead. The delay is a constant, not a setting, so an admin cannot
-shorten the window on the withdrawal they are about to make. Only one may be
-pending at a time, so the withdrawal depositors were told about by
-`emergency_withdrawal_proposed` is the one that runs, and
-`cancel_emergency_withdrawal` abandons it.
-
-`execute_emergency_withdrawal` rechecks the balance before transferring: a
-withdrawal the owner has since spent down through the normal path cannot
-overdraw them. It is deliberately **not** gated on the pause, because an
-incident is exactly when this path is needed; the 48-hour notice, not the
-vault's operating state, is what protects depositors.
-
-### Audit log
-
-The vault keeps an append-only log of its mutations in persistent storage. No
-function updates or removes an entry. `AuditEntry` holds `seq` (from 0),
-`action`, `actor`, `amount` (0 when no asset amount applies) and `timestamp`.
-
-Actions: `Initialized`, `ThresholdsUpdated`, `Deposit`, `WithdrawalRequested`,
-`WithdrawalExecuted`, `WithdrawalQueued`, `WithdrawalDelaySet`,
-`AdminProposed`, `AdminTransferred`. A call that fails records nothing.
-
-- `get_audit_log(start: u64, limit: u32) -> Vec<AuditEntry>`: oldest first,
-  at most 50 entries. No auth.
-- `audit_log_count() -> u64`: entries written so far. No auth.
-
-### Delta reporting, reserve whitelist and reserve snapshots (issues #297, #307, #280)
-
-`post_reserve_delta(reporter, sac, delta, as_of, doc_hash, doc_uri)` restates
-the reporter's own latest figure at the tier they speak at now by a signed
-`delta`, instead of resubmitting the whole amount. The resulting figure goes
-through every `post_reserve` check (tier, plausibility, staleness, reporter
-caps, document floor) and is stored as a full `ReserveReport`, emitting
-`reserve_posted` with the resulting amount followed by
-`reserve_delta_posted {sac, tier} delta, amount_after, reporter, as_of`.
-`delta == 0`, a result below zero, and overflow are `InvalidAmount`; a
-reporter with no stored figure at their current tier (including after a role
-change) gets `NoPreviousReport = 29` and must post a full figure first. The
-document attests the resulting figure, not just the change.
-
-The covered vault gains an opt-in reserve denomination whitelist.
-`set_approved_reserve(asset, approved)` (admin, idempotent, returning
-whether the set changed) maintains the approved set;
-`set_reserve_whitelist_enabled(bool)` (admin) turns enforcement on. It is off
-by default, including on vaults deployed before it existed, so enabling it is
-the deliberate step that starts refusing deposits whose configured asset is
-not approved, with `ReserveAssetNotApproved = 9`. Removal never affects
-existing balances or withdrawals. `can_deposit()` reflects the whitelist as
-well as coverage. Events: `reserve_approval_changed {asset} approved`,
-`reserve_whitelist_toggled enabled`.
-
-For auditors, the vault records reserve snapshots: `ReserveSnapshot { asset,
-total_reserves, ledger, timestamp }`, where `total_reserves` is the vault's
-whole token balance. Deposits and withdrawals record one automatically;
-`record_reserve_snapshot()` (admin) records one on demand. Storage is a
-bounded ring of the most recent `MAX_RESERVE_SNAPSHOTS = 32` ledgers (a second
-record in one ledger replaces the first), emitting
-`reserve_snapshot_recorded {asset} total_reserves, ledger`.
-`reserve_snapshot_at(ledger)` returns the snapshot recorded at or before that
-ledger, or `None` when the ring holds nothing that old;
-`latest_reserve_snapshot()` reads the newest entry. Soroban
-cannot reconstruct state at a past ledger, so snapshots answer only from when
-this feature was deployed and only for retained ledgers; older history lives
-in events, off-chain. Both contracts' `version()` is now 2.
-
-The vault has an admin, set in the constructor, who configures the coverage
-fee. `set_fee(fee_bps, recipient)` stores the fee in basis points and the
-address that receives it; `MAX_FEE_BPS = 1_000` (10%) is the ceiling, and a
-larger value fails with `InvalidFee`. Both values are stored together. A
-vault that never called `set_fee` takes no fee and has no recipient; a rate
-of `0` takes no fee and leaves the last recipient stored. `fee_bps()` and
-`fee_recipient()` are public views.
-
-On a successful `deposit`, the vault takes
-`fee = amount * fee_bps / 10_000` (rounded down) from the deposited amount and
-sends it from the vault to the recipient in the same transaction. The
-depositor is credited with `amount - fee`, while `deposited {from} amount`
-records the gross amount transferred in, unchanged from before the fee
-existed. When `fee > 0` the vault also publishes
-`fee_charged {from, recipient} fee, net`, where `net = amount - fee`, so an
-indexer can reconcile the two figures without knowing the current rate. A fee
-that rounds down to zero publishes no `fee_charged` event. The coverage gate
-is checked on the gross amount, exactly as before.
-
-Errors (`VaultError`): `InvalidAmount = 1`, `NotCovered = 2`,
-`InsufficientBalance = 3`, `InvalidFee = 4`. Causes and remedies, and the
-asset-contract errors a vault call can surface:
+`InsufficientBalance = 3`, `Migrated = 4`, `InvalidMigration = 5`,
+`BelowMinimumDeposit = 6`, `InvalidMaturity = 7`. Causes and remedies, and the asset-contract
+errors a vault call can surface:
 [ERRORS.md](ERRORS.md#vaulterror).
 
 ## User flow → function map
@@ -1084,78 +743,6 @@ asset-contract errors a vault call can surface:
 | Front end shows whether the vault is taking deposits | `covered-vault.can_deposit` |
 | Someone freezes the current coverage view on-chain | `coverage-ledger.snapshot_coverage` |
 | Maintainer moves vault balances and tokens to a new vault address | `covered-vault.migrate` |
-
-### Reporter suspension (issue #239)
-
-An admin can temporarily lock a registered reporter without revoking them.
-The reporter stays in the registry, keeps their role, name, metadata and stake,
-and remains in the reporter index. While a suspension is active:
-
-- `role_of(reporter)` returns `None`, so `coverage-ledger` refuses new posts.
-- `is_reporter_active(reporter)` returns `false`.
-- `is_reporter_suspended(reporter)` returns `true` and
-  `suspension_until(reporter)` returns the expiry timestamp.
-
-The suspension is stored under `Suspension(Address)` (persistent, TTL extended
-on write and active reads) as a Unix timestamp. It ends automatically when the
-ledger timestamp reaches that value; an admin can also lift it early with
-`unsuspend_reporter`. Revoking the reporter removes the suspension entry too.
-
-| Function | Auth | Returns | Errors | Event |
-| --- | --- | --- | --- | --- |
-| `suspend_reporter(reporter: Address, duration_secs: u64)` | admin | `()` | `ReporterNotFound`, `InvalidSuspensionDuration` (zero) | `reporter_suspended {reporter} until` |
-| `unsuspend_reporter(reporter: Address)` | admin | `()` | `ReporterNotFound` | `reporter_unsuspended {reporter}` (when a suspension was removed) |
-| `is_reporter_suspended(reporter: Address)` | — | `bool` | — | — |
-| `suspension_until(reporter: Address)` | — | `Option<u64>` | — | — |
-
-`InvalidSuspensionDuration = 19`.
-
-### Asset freeze (issue #240)
-
-An admin can halt new supply and reserve posts for one listed asset without
-delisting it. Existing reports remain readable, and coverage queries keep
-answering from the stored figures.
-
-| Function | Auth | Returns | Errors | Event |
-| --- | --- | --- | --- | --- |
-| `freeze_asset(sac: Address)` | admin | `()` | `AssetNotListed` | `asset_frozen {sac}` |
-| `unfreeze_asset(sac: Address)` | admin | `()` | `AssetNotListed` | `asset_unfrozen {sac}` |
-| `is_asset_frozen(sac: Address)` | — | `bool` | — | — |
-
-`AssetFrozen = 26`. `post_supply` and `post_reserve` fail with `AssetFrozen`
-while the asset is frozen. Delisting an asset removes its freeze entry.
-
-### Per-asset coverage window (issue #241)
-
-An admin can override the caller-supplied `max_age` for one listed asset.
-The override applies to `coverage_status`, `is_covered`, `is_covered_at` and
-`coverage_bps` until it is cleared.
-
-| Function | Auth | Returns | Errors | Event |
-| --- | --- | --- | --- | --- |
-| `set_asset_coverage_window(sac: Address, max_age_secs: u64)` | admin | `()` | `AssetNotListed`, `InvalidCoverageWindow` (zero) | `asset_coverage_window_set {sac} max_age_secs` |
-| `clear_asset_coverage_window(sac: Address)` | admin | `()` | `AssetNotListed` | `asset_coverage_window_cleared {sac}` |
-| `asset_coverage_window(sac: Address)` | — | `Option<u64>` | — | — |
-
-`InvalidCoverageWindow = 27`.
-
-### Vault slashing (issue #242)
-
-A confirmed dispute in the registry can penalise the reporter's tracked stake.
-The registry's admin names the vault as its slash authority with
-`set_slash_authority`. The vault admin sets a slash fraction between 1 and
-10,000 basis points, then calls `slash_reporter` for a reporter and a report
-id whose registry dispute reached the rejection quorum. The vault calls
-`registry.slash_stake` and records the report id so it cannot be slashed twice.
-
-| Function | Auth | Returns | Errors | Event |
-| --- | --- | --- | --- | --- |
-| `set_slash_config(slash_bps: u32)` | vault admin | `()` | `InvalidSlashConfig` | `slash_config_set slash_bps` |
-| `get_slash_bps()` | — | `u32` | — | — |
-| `slash_reporter(reporter: Address, report_id: BytesN<32>)` | vault admin | `i128` remaining stake | `InvalidSlashConfig`, `AlreadySlashed`, `DisputeNotConfirmed`, `InvalidSlashAmount` | `reporter_slashed {reporter, report_id} amount, remaining_stake` |
-
-The registry appends `NotSlashAuthority = 20` and exposes `slash_authority() ->
-Option<Address>` and `dispute_confirmed(report_id) -> bool`.
 
 ## Out of scope for v0.1
 

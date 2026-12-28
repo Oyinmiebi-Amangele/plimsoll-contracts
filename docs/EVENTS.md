@@ -129,113 +129,6 @@ snapshot and emits a new event; the event series is the history. The call
 fails with `NoCoverage` when there is no supply snapshot or no qualifying
 report to freeze.
 
-### `report_proof_attached`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `issuer_delegate_set` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| data | `delegate` | `Address` |
-
-Raised by `set_issuer_delegate` with `Some(delegate)`, which the asset's
-issuer must authorise. From then on `delegate` posts at `IssuerSigned` for
-`sac`, and a previous delegate's issuer-signed figures stop counting. No
-testnet example yet.
-
-### `issuer_delegate_cleared`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `issuer_delegate_cleared` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-
-Raised by `set_issuer_delegate` with `None`. The cleared delegate can no longer
-post for `sac`, and its issuer-signed figures stop counting. No testnet example
-yet.
-### `reserve_amended`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reserve_amended` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| topic 2 | `tier` | `Tier` (`u32`) |
-| data | `amount` | `i128` |
-| data | `previous_amount` | `i128` |
-| data | `as_of` | `u64` |
-| data | `reporter` | `Address` (account) |
-| data | `doc_hash` | `BytesN<32>` |
-| data | `doc_uri` | `String` (at most 256 characters) |
-
-Raised by `amend_report` when a reporter corrects their own report within
-`REPORT_AMENDMENT_WINDOW_SECS` of posting it. `as_of` and `posted_at` keep the
-original values so freshness and the window are unchanged; `previous_amount`
-records the figure that was replaced. No testnet example yet.
-
-### `reserve_retracted`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reserve_retracted` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| topic 2 | `tier` | `Tier` (`u32`) |
-| data | `reporter` | `Address` (account) |
-| data | `proof_hash` | `BytesN<32>` |
-
-Raised by `post_reserve_with_proof` or `set_report_proof` after the Merkle root
-of reserve evidence is stored for that reporter's report.
-
-### `report_challenged`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `report_challenged` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| topic 2 | `tier` | `Tier` (`u32`) |
-| data | `reporter` | `Address` (account) |
-| data | `challenger` | `Address` (account) |
-| data | `challenged_at` | `u64` |
-
-Raised by a third party's `challenge_report` against a stale report. The report
-stops counting until its reporter posts a newer figure or retracts it.
-
-### `asset_frozen`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_frozen` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-
-No data map. Raised by `freeze_asset` after new posts for the asset are halted.
-
-### `asset_unfrozen`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_unfrozen` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-
-No data map. Raised by `unfreeze_asset` after posting is restored.
-
-### `asset_coverage_window_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_coverage_window_set` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-| data | `max_age_secs` | `u64` |
-
-Raised by `set_asset_coverage_window` after storing the per-asset override.
-
-### `asset_coverage_window_cleared`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `asset_coverage_window_cleared` | `Symbol` |
-| topic 1 | `sac` | `Address` (contract) |
-
-No data map. Raised by `clear_asset_coverage_window` after restoring the global
-`max_age`.
-
 ### `admin_transferred`
 
 | | Name | Type |
@@ -320,40 +213,6 @@ Testnet: the indexer's supply poster was registered in
 | topic 0 | `reporter_revoked` | `Symbol` |
 | topic 1 | `reporter` | `Address` (account) |
 
-### `probation_period_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `probation_period_set` | `Symbol` |
-| data | `period_secs` | `u64` |
-
-Raised by reporter-registry `set_probation_period` when the admin sets the
-probation window for newly registered reporters. Zero disables probation.
-
-### `stake_changed`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `stake_changed` | `Symbol` |
-| topic 1 | `reporter` | `Address` (account) |
-| data | `old_stake` | `i128` |
-| data | `new_stake` | `i128` |
-
-Raised by `top_up_stake` and `reduce_stake` whenever a reporter's tracked stake
-is updated, and by `revoke` (with `new_stake = 0`) if the revoked reporter held
-a positive tracked stake.
-
-### `stake_source_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `stake_source_set` | `Symbol` |
-| topic 1 | `source` | `Address` (contract) |
-| data | `trusted` | `bool` |
-
-Raised by the registry admin when a contract is enabled or disabled as a source
-of overflow-backed stake updates.
-
 No data map. Revocation does not delete the reports a reporter already posted,
 but from that transaction on the coverage ledger stops counting them:
 `coverage`, `is_covered`, `get_report` and `get_reports` skip an auditor or
@@ -362,31 +221,27 @@ SPEC.md). A key rotation is distinct from revocation: it retains the retired
 key's role for previously posted reports while preventing further posts from
 that key. The indexer leaves the history in place. No testnet example.
 
-### `receipt_minted`
+### `reporter_api_key_set`
 
 | | Name | Type |
 | --- | --- | --- |
-| topic 0 | `receipt_minted` | `Symbol` |
+| topic 0 | `reporter_api_key_set` | `Symbol` |
 | topic 1 | `reporter` | `Address` (account) |
-| data | `amount` | `i128` |
-| data | `balance` | `i128` |
+| data | `api_key_hash` | `BytesN<32>` |
 
-Raised after `stake_changed` when a stake change leaves a reporter with more
-deposit receipts than before. `amount` is what was minted and `balance` what
-the reporter now holds, which equals their tracked stake. For stake recorded
-before receipts existed, `amount` can differ from the change in stake.
+Raised by `set_reporter_api_key` after the admin stores or replaces the hash
+of a reporter's optional API key. Only the hash is on chain; the key itself is
+never published.
 
-### `receipt_burned`
+### `reporter_api_key_cleared`
 
 | | Name | Type |
 | --- | --- | --- |
-| topic 0 | `receipt_burned` | `Symbol` |
+| topic 0 | `reporter_api_key_cleared` | `Symbol` |
 | topic 1 | `reporter` | `Address` (account) |
-| data | `amount` | `i128` |
-| data | `balance` | `i128` |
 
-Raised after `stake_changed` by `reduce_stake`, and by `revoke` and
-`batch_deregister` with `balance = 0` when the reporter held receipts.
+No data map. Raised by `clear_reporter_api_key` after the admin removes the
+hash. Verification returns `false` from then on.
 
 ### `admin_transferred`
 
@@ -477,6 +332,40 @@ Testnet:
 Withdrawal is not gated on coverage: a depositor can always leave. No testnet
 example yet.
 
+### `reserve_locked`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `reserve_locked` | `Symbol` |
+| topic 1 | `from` | `Address` |
+| data | `amount` | `i128` |
+| data | `unlock_at` | `u64` |
+
+Raised by `deposit_locked` after the tokens move into the vault and a new
+locked reserve lot is recorded for the depositor.
+
+### `reserve_matured`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `reserve_matured` | `Symbol` |
+| topic 1 | `holder` | `Address` |
+| data | `amount` | `i128` |
+
+Raised by `withdraw` when matured locked lots are moved into the holder's
+liquid balance. If no lot has matured, no event is emitted.
+
+### `min_deposit_updated`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `min_deposit_updated` | `Symbol` |
+| data | `old_min_deposit` | `i128` |
+| data | `new_min_deposit` | `i128` |
+
+Raised by `set_min_deposit` after the ledger admin changes the minimum
+positive deposit the vault accepts.
+
 ### `vault_migrated`
 
 | | Name | Type |
@@ -500,63 +389,6 @@ Raised by `migrate` on the old vault after its balances and tokens move to
 
 Raised by `import_migration` on the destination vault after it accepts the
 old vault's config and balances. Each vault imports at most once.
-
-### `reporter_suspended`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reporter_suspended` | `Symbol` |
-| topic 1 | `reporter` | `Address` |
-| data | `until` | `u64` |
-
-Raised by `suspend_reporter` after the suspension timestamp is stored. `until`
-is the Unix timestamp, in seconds, at which the suspension ends.
-
-### `reporter_unsuspended`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reporter_unsuspended` | `Symbol` |
-| topic 1 | `reporter` | `Address` |
-
-No data map. Raised by `unsuspend_reporter` when an existing suspension is
-removed before its expiry.
-
-### `thresholds_updated`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `thresholds_updated` | `Symbol` |
-| data | `old_min_bps` | `u32` |
-| data | `old_max_age` | `u64` |
-| data | `old_min_tier` | `Tier` |
-| data | `new_min_bps` | `u32` |
-| data | `new_max_age` | `u64` |
-| data | `new_min_tier` | `Tier` |
-
-Raised by `update_thresholds` after the stored config is replaced atomically.
-
-### `slash_config_set`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `slash_config_set` | `Symbol` |
-| data | `slash_bps` | `u32` |
-
-Raised by `set_slash_config` after storing the slash fraction.
-
-### `reporter_slashed`
-
-| | Name | Type |
-| --- | --- | --- |
-| topic 0 | `reporter_slashed` | `Symbol` |
-| topic 1 | `reporter` | `Address` |
-| topic 2 | `report_id` | `BytesN<32>` |
-| data | `amount` | `i128` |
-| data | `remaining_stake` | `i128` |
-
-Raised by `slash_reporter` after the registry stake is reduced for a confirmed
-dispute.
 
 ## Reading these events
 

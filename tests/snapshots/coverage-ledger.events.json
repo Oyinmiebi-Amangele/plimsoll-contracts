@@ -113,133 +113,24 @@
       }
     },
     {
-      "name": "report_disputed",
+      "name": "coverage_snapshotted",
       "topics": [
-        "report_disputed",
-        "<contract>",
-        1700000000
-      ],
-      "data": {
-        "bond": 50000000,
-        "disputer": "<account>",
-        "hold_until_ledger": 18280
-      }
-    },
-    {
-      "name": "dispute_bond_settled",
-      "topics": [
-        "dispute_bond_settled",
-        "<contract>",
-        1700000000
-      ],
-      "data": {
-        "amount": 50000000,
-        "disputer": "<account>",
-        "refunded": "False"
-      }
-    },
-    {
-      "name": "dispute_resolved",
-      "topics": [
-        "dispute_resolved",
-        "<contract>",
-        1700000000
-      ],
-      "data": {}
-    },
-    {
-      "name": "subscription_config_set",
-      "topics": [
-        "subscription_config_set"
-      ],
-      "data": {
-        "fee": 10000000,
-        "period": 86400,
-        "token": "<contract>"
-      }
-    },
-    {
-      "name": "watcher_subscribed",
-      "topics": [
-        "watcher_subscribed",
-        "<account>"
-      ],
-      "data": {
-        "expires_at": 1700086400,
-        "fee": 10000000
-      }
-    },
-    {
-      "name": "subscription_renewed",
-      "topics": [
-        "subscription_renewed",
-        "<account>"
-      ],
-      "data": {
-        "expires_at": 1700172801,
-        "fee": 10000000
-      }
-    },
-    {
-      "name": "native_supply_enabled",
-      "topics": [
-        "native_supply_enabled",
+        "coverage_snapshotted",
         "<contract>"
       ],
       "data": {
-        "token": "<contract>"
-      }
-    },
-    {
-      "name": "asset_frozen",
-      "topics": [
-        "asset_frozen",
-        "<contract>"
-      ],
-      "data": {}
-    },
-    {
-      "name": "asset_unfrozen",
-      "topics": [
-        "asset_unfrozen",
-        "<contract>"
-      ],
-      "data": {}
-    },
-    {
-      "name": "asset_coverage_window_set",
-      "topics": [
-        "asset_coverage_window_set",
-        "<contract>"
-      ],
-      "data": {
-        "max_age_secs": 3600
-      }
-    },
-    {
-      "name": "asset_coverage_window_cleared",
-      "topics": [
-        "asset_coverage_window_cleared",
-        "<contract>"
-      ],
-      "data": {}
-    },
-    {
-      "name": "paused",
-      "topics": [
-        "paused"
-      ],
-      "data": {
-        "by": "<account>"
-      }
-    },
-    {
-      "name": "unpaused",
-      "topics": [
-        "unpaused"
-      ],
-      "data": {
-        "by": "<account>"
+        "coverage": {
+        "bps": 9900,
+        "report_as_of": 1700000000,
+        "reserves": 9900000000,
+        "supply": 10000000000,
+        "supply_ledger": 1000,
+        "supply_timestamp": 1700000000,
+        "tier": 3
+      },
+        "ledger": 1000,
+        "min_tier": 2,
+        "timestamp": 1700000000
       }
     },
     {

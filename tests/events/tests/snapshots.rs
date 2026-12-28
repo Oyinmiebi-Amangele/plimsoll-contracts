@@ -344,14 +344,7 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
     );
     events.extend(take(&f.env, &f.ledger_id));
 
-    f.ledger.enable_native_supply(&f.sac, &f.registry_id);
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger.pause();
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger.unpause();
-    events.extend(take(&f.env, &f.ledger_id));
-    f.ledger
-        .batch_delist(&soroban_sdk::vec![&f.env, f.sac.clone()]);
+    f.ledger.snapshot_coverage(&f.sac, &Tier::IssuerSigned);
     events.extend(take(&f.env, &f.ledger_id));
     let next_admin = Address::generate(&f.env);
     f.ledger.transfer_admin(&next_admin);
@@ -375,18 +368,9 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
     let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
     for expected in [
         "asset_listed",
-        "asset_delisted",
-        "asset_frozen",
-        "asset_unfrozen",
-        "asset_coverage_window_set",
-        "asset_coverage_window_cleared",
         "supply_posted",
         "reserve_posted",
-        "reserve_amended",
-        "native_supply_enabled",
-        "paused",
-        "unpaused",
-        "aggregation_strategy_set",
+        "coverage_snapshotted",
         "admin_transferred",
         "upgrade_proposed",
         "upgrade_cancelled",
@@ -420,19 +404,15 @@ fn covered_vault_event_schema_matches_the_snapshot() {
         &BytesN::from_array(&f.env, &[2; 32]),
         &soroban_sdk::String::from_str(&f.env, "https://issuer.example/reserves.pdf"),
     );
-    let vault_admin = Address::generate(&f.env);
-    let approver = Address::generate(&f.env);
+
     let vault_id = f.env.register(
         CoveredVault,
         (
-            vault_admin.clone(),
             f.ledger_id.clone(),
             f.sac.clone(),
             10_000u32,
             DAY,
             Tier::IssuerSigned,
-            approver,
-            100_000_000i128,
         ),
     );
     let vault = CoveredVaultClient::new(&f.env, &vault_id);
@@ -441,42 +421,86 @@ fn covered_vault_event_schema_matches_the_snapshot() {
     soroban_sdk::token::StellarAssetClient::new(&f.env, &f.sac).mint(&user, &(100 * UNIT));
 
     let mut events: std::vec::Vec<EventRecord> = std::vec::Vec::new();
+
+    vault.set_min_deposit(&(5 * UNIT));
+    events.extend(take(&f.env, &vault_id));
+
     vault.deposit(&user, &(40 * UNIT));
     events.extend(take(&f.env, &vault_id));
-    vault.request_withdraw(&user, &(10 * UNIT));
+
+    vault.withdraw(&user, &(10 * UNIT));
     events.extend(take(&f.env, &vault_id));
-    vault.execute_withdraw(&user);
+
+    vault.deposit_locked(&user, &(20 * UNIT), &(T0 + DAY));
     events.extend(take(&f.env, &vault_id));
-    let next_vault_admin = Address::generate(&f.env);
-    vault.propose_admin(&next_vault_admin);
-    events.extend(take(&f.env, &vault_id));
-    vault.accept_admin();
+
+    f.env.ledger().set_timestamp(T0 + DAY);
+    vault.withdraw(&user, &(20 * UNIT));
     events.extend(take(&f.env, &vault_id));
 
     let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
     for expected in [
-        "reserve_approval_changed",
-        "reserve_whitelist_toggled",
-        "paused",
-        "unpaused",
-        "fee_set",
-        "fee_charged",
+        "min_deposit_updated",
         "deposited",
         "withdrawal_queued",
         "withdrawn",
-        "thresholds_updated",
-        "slash_config_set",
-        "reporter_slashed",
-        "vault_admin_proposed",
-        "vault_admin_transferred",
-        "coverage_floor_updated",
-        "asset_at_risk",
-        "asset_recovered",
+        "reserve_locked",
+        "reserve_matured",
     ] {
-        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+        assert!(
+            names.contains(&expected),
+            "the harness did not emit {expected}; events: {names:?}"
+        );
     }
     assert_snapshot(
         "covered-vault.events.json",
         &render_snapshot("covered-vault", &events),
+    );
+}
+
+#[test]
+fn reporter_registry_event_schema_matches_the_snapshot() {
+    let f = setup();
+    let registry = ReporterRegistryClient::new(&f.env, &f.registry_id);
+    let mut events: std::vec::Vec<EventRecord> = std::vec::Vec::new();
+
+    let who = Address::generate(&f.env);
+    registry.set_reporter(
+        &who,
+        &Role::Auditor,
+        &soroban_sdk::String::from_str(&f.env, "auditor"),
+    );
+    events.extend(take(&f.env, &f.registry_id));
+
+    registry.set_reporter_api_key(&who, &BytesN::from_array(&f.env, &[9; 32]));
+    events.extend(take(&f.env, &f.registry_id));
+
+    registry.clear_reporter_api_key(&who);
+    events.extend(take(&f.env, &f.registry_id));
+
+    registry.revoke(&who);
+    events.extend(take(&f.env, &f.registry_id));
+
+    let next_admin = Address::generate(&f.env);
+    registry.transfer_admin(&next_admin);
+    events.extend(take(&f.env, &f.registry_id));
+
+    let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
+    for expected in [
+        "reporter_set",
+        "reporter_api_key_set",
+        "reporter_api_key_cleared",
+        "reporter_revoked",
+        "admin_transferred",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "the harness did not emit {expected}; events: {names:?}"
+        );
+    }
+
+    assert_snapshot(
+        "reporter-registry.events.json",
+        &render_snapshot("reporter-registry", &events),
     );
 }
